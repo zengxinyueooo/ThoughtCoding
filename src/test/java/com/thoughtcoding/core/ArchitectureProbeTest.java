@@ -20,11 +20,13 @@ import java.util.concurrent.atomic.*;
 import java.nio.file.*;
 import java.net.InetSocketAddress;
 import java.io.*;
+import java.sql.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 // Synthetic inputs only. No model credentials or remote network required.
+// The regression assertions describe the intended behavior. The storage probe also checks growth and round-trip fidelity.
 public class ArchitectureProbeTest {
     @TempDir Path dir;
 
@@ -182,4 +184,45 @@ public class ArchitectureProbeTest {
         } finally { server.stop(0); }
     }
 
+    @Test void checkpointGrowth() throws Exception {
+        try(var scope = Sandbox.enterWorkspace(dir)) {
+            var store = new TaskStore(dir.resolve("tasks"));
+            var tasks = new TaskService(store);
+            var history = new ArrayList<>(List.of(new ChatMessage("user","objective")));
+            String id = tasks.create("session",null,"objective",history);
+            try (var run = tasks.open(id,"session",false)) {
+                for (int i=1; i<=50; i++) {
+                    String pid = "id" + i;
+                    var call = new ToolCall("read",Map.of(),null,false,0,false,pid);
+                    history.add(ChatMessage.assistantWithToolCalls("",List.of(new ToolCallRef(pid,"read","{}"))));
+                    run.boundary(ExecutionCheckpoint.Phase.BEFORE_MODEL,history.subList(0,history.size()-1),i-1,0,false);
+                    run.prepare(List.of(call),history);
+                    String invocation = run.checkpoint().batch().getFirst();
+                    run.started(invocation);
+                    String data = "%04d".formatted(i) + "X".repeat(8188);
+                    run.complete(invocation,ToolExecutionPipeline.Outcome.executed(ToolResult.success(data,0)),false);
+                    history.add(ChatMessage.toolResult(pid,"read",data));
+                    run.boundary(ExecutionCheckpoint.Phase.TOOLS,history,i-1,0,false);
+                    run.boundary(ExecutionCheckpoint.Phase.BEFORE_MODEL,history,i,0,false);
+                    if (i == 10 || i == 20 || i == 50) {
+                        var restarted = new TaskStore(dir.resolve("tasks"));
+                        assertEquals(run.checkpoint(), restarted.load(id));
+                        try(var c=DriverManager.getConnection("jdbc:sqlite:"+store.databasePath());
+                            var s=c.createStatement();
+                            var r=s.executeQuery("SELECT count(*),sum(length(cast(checkpoint_json as blob))),max(length(cast(checkpoint_json as blob))) FROM checkpoints")) {
+                            assertTrue(r.next());
+                            try (var bodies = c.createStatement();
+                                 var n = bodies.executeQuery("SELECT count(*) FROM checkpoint_bodies")) {
+                                assertTrue(n.next());
+                                assertEquals(i, n.getInt(1), "one unique body per round");
+                            }
+                            assertTrue(r.getLong(2) < 65536L * i, "regression to full history snapshots");
+                            System.out.printf("PROBE rounds=%d payload=%d versions=%d jsonBytes=%d largest=%d dbBytes=%d%n",
+                                i,i*8192,r.getInt(1),r.getLong(2),r.getLong(3),Files.size(store.databasePath()));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

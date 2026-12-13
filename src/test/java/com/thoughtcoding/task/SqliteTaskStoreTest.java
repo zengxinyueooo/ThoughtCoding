@@ -33,6 +33,78 @@ class SqliteTaskStoreTest {
         return name;
     }
 
+    private ExecutionCheckpoint withText(long version, String body) {
+        var cp = cp("task", version);
+        String wrapped = "<tool_output tool=\"read\">\n" + body + "\n</tool_output>";
+        return new ExecutionCheckpoint(1, cp.task(), cp.workspace(), cp.fileHashes(), cp.phase(),
+                cp.iterations(), 0, false, List.of(new ExecutionCheckpoint.Message("tool", wrapped, "a", "read", null)),
+                List.of(new ExecutionCheckpoint.Invocation("i", "a", "read", Map.of(),
+                        ExecutionCheckpoint.InvocationStatus.SUCCEEDED, true, body, null, 10, false)),
+                List.of(), cp.metadata(), cp.receipts());
+    }
+
+    @Test void versionOneDatabaseRetainsLegacyRowsWhenWritingDeltas() throws Exception {
+        var old = new SqliteTaskStore(database());
+        var first = cp("task", 1);
+        old.commit(first, 0);
+        String legacyJson = SqliteTaskStore.JSON.writeValueAsString(first);
+        try (var c = old.connect(); var s = c.createStatement();
+             var update = c.prepareStatement("UPDATE checkpoints SET checkpoint_json=?")) {
+            update.setString(1, legacyJson);
+            update.executeUpdate();
+            s.execute("DROP TABLE checkpoint_bodies");
+            s.execute("DELETE FROM schema_migrations WHERE version=2");
+            s.execute("PRAGMA user_version=1");
+        }
+        var upgraded = new SqliteTaskStore(database());
+        assertEquals(first, upgraded.load("task"));
+        upgraded.commit(cp("task", 2), 1);
+        upgraded.commit(cp("task", 3), 2);
+        assertEquals(cp("task", 3), new SqliteTaskStore(database()).load("task"));
+        try (var c = upgraded.connect(); var s = c.createStatement();
+             var r = s.executeQuery("SELECT checkpoint_json FROM checkpoints WHERE version=1")) {
+            assertTrue(r.next());
+            assertEquals(legacyJson, r.getString(1));
+        }
+    }
+
+    @Test void deduplicatesWrappedBodyAndRejectsCorruption() throws Exception {
+        var store = new SqliteTaskStore(database());
+        var cp = withText(1, "数据".repeat(1024));
+        store.commit(cp, 0);
+        assertEquals(cp, store.load("task"));
+        try (var c = store.connect(); var s = c.createStatement()) {
+            assertEquals(1, s.executeUpdate("UPDATE checkpoint_bodies SET body=x'FF'"));
+        }
+        assertThrows(TaskPersistenceException.class, () -> store.load("task"));
+    }
+
+    @Test void rollbackDoesNotLeaveAnOrphanBodyOrAdvanceThePrefixCache() throws Exception {
+        var store = new SqliteTaskStore(database());
+        store.commit(cp("task", 1), 0);
+        try (var c = store.connect(); var s = c.createStatement()) {
+            s.execute("CREATE TRIGGER fail_delta BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'stop'); END");
+            assertThrows(TaskPersistenceException.class, () -> store.commit(withText(2, "X".repeat(4096)), 1));
+            try (var r = s.executeQuery("SELECT count(*) FROM checkpoint_bodies")) {
+                assertTrue(r.next());
+                assertEquals(0, r.getInt(1));
+            }
+            s.execute("DROP TRIGGER fail_delta");
+        }
+        store.commit(cp("task", 2), 1);
+        assertEquals(cp("task", 2), store.load("task"));
+    }
+
+    @Test void missingDeltaIsFatalAndNextAnchorIsIndependent() throws Exception {
+        var store = new SqliteTaskStore(database());
+        for (int v = 1; v <= 34; v++) store.commit(cp("task", v), v - 1);
+        try (var c = store.connect(); var s = c.createStatement()) {
+            s.executeUpdate("DELETE FROM checkpoints WHERE version=30");
+            assertThrows(java.io.IOException.class, () -> CheckpointCodec.load(c, "task", 32));
+            assertEquals(cp("task", 34), CheckpointCodec.load(c, "task", 34));
+        }
+    }
+
     @Test void snapshotsAndIndexedTaskStatePersistAcrossConnections() throws Exception {
         var store = new SqliteTaskStore(database());
         store.commit(cp("task", 1), 0);

@@ -22,5 +22,6 @@ public final class TaskStore implements TaskStorage {
     public boolean exists(String taskId) { return storage.exists(taskId); }
     public void commit(ExecutionCheckpoint checkpoint, long expectedVersion) { storage.commit(checkpoint, expectedVersion); }
     public List<TaskState> list(String sessionId) { return storage.list(sessionId); }
+    List<ExecutionCheckpoint> pendingResults(String sessionId) { return storage.pendingResults(sessionId); }
     public List<Long> checkpoints(String taskId) { return storage.checkpoints(taskId); }
 }

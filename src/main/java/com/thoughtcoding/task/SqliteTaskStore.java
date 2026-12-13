@@ -13,6 +13,7 @@ public final class SqliteTaskStore implements TaskStorage {
     static final ObjectMapper JSON = new ObjectMapper();
     private final Path database;
     private final int busyTimeout;
+    private final CheckpointCodec codec = new CheckpointCodec();
 
     public SqliteTaskStore(Path database) { this(database, 5000); }
     SqliteTaskStore(Path database, int busyTimeout) {
@@ -45,7 +46,7 @@ public final class SqliteTaskStore implements TaskStorage {
             try {
                 int version;
                 try (ResultSet result = s.executeQuery("PRAGMA user_version")) { result.next(); version = result.getInt(1); }
-                if (version > 1) throw new SQLException("数据库版本高于当前程序支持的版本: " + version);
+                if (version > 2) throw new SQLException("数据库版本高于当前程序支持的版本: " + version);
                 if (version == 0) {
                     s.execute("""
                         CREATE TABLE tasks (
@@ -67,7 +68,11 @@ public final class SqliteTaskStore implements TaskStorage {
                     s.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
                     s.execute("INSERT INTO schema_migrations VALUES(1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))");
                     s.execute("CREATE TABLE legacy_imports(task_id TEXT PRIMARY KEY REFERENCES tasks(task_id), source_head TEXT NOT NULL)");
-                    s.execute("PRAGMA user_version=1");
+                }
+                if (version < 2) {
+                    s.execute("CREATE TABLE checkpoint_bodies(digest TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID");
+                    s.execute("INSERT INTO schema_migrations VALUES(2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))");
+                    s.execute("PRAGMA user_version=2");
                 }
                 s.execute("COMMIT");
             } catch (Exception e) { rollback(c); throw e; }
@@ -83,15 +88,16 @@ public final class SqliteTaskStore implements TaskStorage {
 
     @Override public ExecutionCheckpoint load(String id) {
         TaskLeaseManager.validateId(id);
-        try (Connection c = connect(); PreparedStatement s = c.prepareStatement("""
-                SELECT c.checkpoint_json, c.version FROM tasks t JOIN checkpoints c
-                ON c.task_id=t.task_id AND c.version=t.current_version WHERE t.task_id=?
-                """)) {
+        try (Connection c = connect(); PreparedStatement s = c.prepareStatement(
+                "SELECT current_version FROM tasks WHERE task_id=?")) {
             s.setString(1, id);
+            long version;
             try (ResultSet r = s.executeQuery()) {
                 if (!r.next()) throw new IllegalStateException("任务不存在: " + id);
-                return decode(r.getString(1), id, r.getLong(2));
+                version = r.getLong(1);
             }
+            // Immutable versions and bodies are append-only. A concurrent writer cannot alter this generation.
+            return CheckpointCodec.load(c, id, version);
         } catch (SQLException | IOException e) { throw failure("读取任务失败: " + id, e); }
     }
 
@@ -113,6 +119,34 @@ public final class SqliteTaskStore implements TaskStorage {
         } catch (SQLException | IOException e) { throw failure("读取任务列表失败", e); }
     }
 
+    /** Filter on the latest envelope before materializing any potentially large histories. */
+    List<ExecutionCheckpoint> pendingResults(String sessionId) {
+        String sql = """
+            WITH heads AS (
+                SELECT t.task_id, t.parent_task_id, t.updated_at, c.version, c.checkpoint_json AS data
+                FROM tasks t JOIN checkpoints c ON c.task_id=t.task_id AND c.version=t.current_version
+                WHERE t.session_id=?
+            ), receipts AS (
+                SELECT DISTINCT r.value FROM heads h, json_each(h.data, '$.receipts') r
+            )
+            SELECT task_id,version FROM heads
+            WHERE parent_task_id IS NOT NULL
+                AND (json_extract(data, '$.metadata.background')='true'
+                     OR json_extract(data, '$.metadata.deliverToInbox')='true')
+                AND json_extract(data, '$.metadata.resultId') IS NOT NULL
+                AND json_extract(data, '$.metadata.resultId') NOT IN (SELECT value FROM receipts)
+            ORDER BY updated_at DESC,task_id
+            """;
+        try (Connection c = connect(); var s = c.prepareStatement(sql)) {
+            s.setString(1, sessionId);
+            List<ExecutionCheckpoint> pending = new ArrayList<>();
+            try (var r = s.executeQuery()) {
+                while (r.next()) pending.add(CheckpointCodec.load(c, r.getString(1), r.getLong(2)));
+            }
+            return List.copyOf(pending);
+        } catch (SQLException | IOException e) { throw failure("读取后台任务结果失败", e); }
+    }
+
     @Override public List<Long> checkpoints(String id) {
         TaskLeaseManager.validateId(id);
         try (Connection c = connect(); PreparedStatement s = c.prepareStatement("SELECT version FROM checkpoints WHERE task_id=? ORDER BY version")) {
@@ -132,8 +166,10 @@ public final class SqliteTaskStore implements TaskStorage {
             transaction.execute("BEGIN IMMEDIATE");
             try {
                 writeState(c, cp.task(), expectedVersion);
-                insertCheckpoint(c, cp);
+                var encoded = codec.encode(c, cp);
+                insertCheckpoint(c, cp, encoded.json());
                 transaction.execute("COMMIT");
+                codec.committed(encoded.index());
             } catch (Exception e) { rollback(c); throw e; }
         } catch (Exception e) { throw failure("任务检查点提交失败，已停止后续执行: " + cp.task().taskId(), e); }
     }
@@ -151,10 +187,10 @@ public final class SqliteTaskStore implements TaskStorage {
         }
     }
 
-    private static void insertCheckpoint(Connection c, ExecutionCheckpoint cp) throws SQLException, IOException {
+    private static void insertCheckpoint(Connection c, ExecutionCheckpoint cp, String json) throws SQLException, IOException {
         try (PreparedStatement s = c.prepareStatement("INSERT INTO checkpoints VALUES(?,?,?,?)")) {
             s.setString(1, cp.task().taskId()); s.setLong(2, cp.task().version());
-            s.setString(3, JSON.writeValueAsString(cp)); s.setString(4, cp.task().updatedAt()); s.executeUpdate();
+            s.setString(3, json); s.setString(4, cp.task().updatedAt()); s.executeUpdate();
         }
     }
 
@@ -197,7 +233,7 @@ public final class SqliteTaskStore implements TaskStorage {
                     }
                     if (task.completed()) throw new SQLException("已迁移任务的数据库记录丢失，拒绝回退旧 JSON: " + task.id());
                     writeState(c, task.latest().task(), 0);
-                    for (var cp : task.generations()) insertCheckpoint(c, cp);
+                    for (var cp : task.generations()) insertCheckpoint(c, cp, JSON.writeValueAsString(cp));
                     try (PreparedStatement s = c.prepareStatement("INSERT INTO legacy_imports VALUES(?,?)")) {
                         s.setString(1, task.id()); s.setString(2, task.head()); s.executeUpdate();
                     }

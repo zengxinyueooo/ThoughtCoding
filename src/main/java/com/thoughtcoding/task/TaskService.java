@@ -60,14 +60,7 @@ public final class TaskService {
     }
 
     public List<ExecutionCheckpoint> pendingResults(String sessionId) {
-        List<ExecutionCheckpoint> all = store.list(sessionId).stream().map(s -> store.load(s.taskId())).toList();
-        Set<String> received = new HashSet<>();
-        all.forEach(cp -> received.addAll(cp.receipts()));
-        return all.stream().filter(cp -> cp.task().parentTaskId() != null
-                        && ("true".equals(cp.metadata().get("background"))
-                            || "true".equals(cp.metadata().get("deliverToInbox")))
-                        && cp.metadata().containsKey("resultId")
-                        && !received.contains(cp.metadata().get("resultId"))).toList();
+        return store.pendingResults(sessionId);
     }
 
     public String create(String sessionId, String parentTaskId, String objective, List<ChatMessage> history) {
@@ -282,7 +275,13 @@ public final class TaskService {
 
         public synchronized void boundary(Phase phase, List<ChatMessage> history, int iterations,
                                           int continuations, boolean nudge) {
-            save(phase, messages(history), cp.invocations(), phase == Phase.TOOLS ? cp.batch() : List.of(),
+            if (closed) throw new IllegalStateException("任务执行句柄已关闭");
+            List<Message> next = messages(history);
+            List<String> batch = phase == Phase.TOOLS ? cp.batch() : List.of();
+            // Coalesce only identical boundaries. STARTED and result commits never use this shortcut.
+            if (phase == cp.phase() && iterations == cp.iterations() && continuations == cp.stopContinuations()
+                    && nudge == cp.completionNudge() && cp.messages().equals(next) && cp.batch().equals(batch)) return;
+            save(phase, next, cp.invocations(), batch,
                     cp.fileHashes(), iterations, continuations, nudge, state().status(), state().stopReason(),
                     state().steps(), state().runId());
         }
