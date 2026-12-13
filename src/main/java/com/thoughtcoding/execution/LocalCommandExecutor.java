@@ -1,6 +1,6 @@
 package com.thoughtcoding.execution;
 
-import com.thoughtcoding.core.CancelToken;
+import com.thoughtcoding.model.Cancellation;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Base64;
@@ -9,7 +9,7 @@ import java.util.Locale;
 /** Compatibility mode; deliberately provides no OS sandbox. */
 public final class LocalCommandExecutor implements CommandExecutor {
     @Override
-    public Result execute(String command, Path workspace, int seconds, CancelToken token) throws Exception {
+    public Result execute(String command, Path workspace, int seconds, Cancellation token) throws Exception {
         ProcessBuilder builder;
         if (System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win")) {
             String script = "$ProgressPreference = 'SilentlyContinue'; "

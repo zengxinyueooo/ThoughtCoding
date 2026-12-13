@@ -103,13 +103,13 @@ public class LangChainService implements AIService {
 
     @Override
     public List<ChatMessage> streamingChat(String input, List<ChatMessage> history, String modelName,
-                                           com.thoughtcoding.core.CancelToken token) {
+                                           com.thoughtcoding.model.Cancellation token) {
         return streamingChat(input, history, modelName, token, null);
     }
 
     @Override
     public List<ChatMessage> streamingChat(String input, List<ChatMessage> history, String modelName,
-                                           com.thoughtcoding.core.CancelToken token, String recalledMemories) {
+                                           com.thoughtcoding.model.Cancellation token, String recalledMemories) {
         if (messageHandler == null) {
             throw new IllegalStateException("Message handler not set");
         }
@@ -126,7 +126,7 @@ public class LangChainService implements AIService {
     }
 
     private void observedStream(ModelRoute route, dev.langchain4j.model.chat.request.ChatRequest request,
-                                StreamingChatResponseHandler handler, com.thoughtcoding.core.CancelToken token,
+                                StreamingChatResponseHandler handler, com.thoughtcoding.model.Cancellation token,
                                 CompletableFuture<?> future) {
         try {
             com.thoughtcoding.observability.ModelTracing.stream(route.client(), request, handler,
@@ -162,7 +162,7 @@ public class LangChainService implements AIService {
      * 纯函数，便于单测覆盖决策矩阵。
      */
     static Long nextRetryDelayMs(Throwable error, int attemptsSoFar,
-                                 boolean shouldStop, com.thoughtcoding.core.CancelToken token) {
+                                 boolean shouldStop, com.thoughtcoding.model.Cancellation token) {
         if (shouldStop || (token != null && token.isCancelled())) {
             return null;
         }
@@ -189,7 +189,7 @@ public class LangChainService implements AIService {
     @Override
     public SubagentTurn chatOnceForSubagent(String systemPrompt, List<ChatMessage> history,
                                             java.util.function.Consumer<String> tokenSink,
-                                            com.thoughtcoding.core.CancelToken token) {
+                                            com.thoughtcoding.model.Cancellation token) {
         try {
             return nextTurn(new TurnRequest(null, true, systemPrompt, history, List.of(), null), tokenSink, token);
         } catch (RuntimeException e) {
@@ -198,7 +198,7 @@ public class LangChainService implements AIService {
     }
 
     @Override
-    public SubagentTurn nextTurn(TurnRequest input, Consumer<String> tokens, com.thoughtcoding.core.CancelToken token) {
+    public SubagentTurn nextTurn(TurnRequest input, Consumer<String> tokens, com.thoughtcoding.model.Cancellation token) {
         var route = resolveModel(input.model());
         var specs = currentToolSpecifications().stream()
                 .filter(s -> !input.child() || !"subAgent".equals(s.name())).toList();
@@ -208,7 +208,7 @@ public class LangChainService implements AIService {
 
     private SubagentTurn request(ModelRoute route, List<dev.langchain4j.data.message.ChatMessage> messages,
                                   List<dev.langchain4j.agent.tool.ToolSpecification> specs,
-                                  Consumer<String> tokenSink, com.thoughtcoding.core.CancelToken token,
+                                  Consumer<String> tokenSink, com.thoughtcoding.model.Cancellation token,
                                   boolean main) {
         Telemetry.logicalCall();
         var builder = dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages);
@@ -331,7 +331,7 @@ public class LangChainService implements AIService {
 
         List<ChatMessage> managedHistory = history;
         if (contextManager != null && history != null && !history.isEmpty()) {
-            managedHistory = contextManager.getContextForAI(history, reservedTokens);
+            managedHistory = contextManager.getContextForAI(history, reservedTokens, request.model());
         }
 
         if (managedHistory != null && !managedHistory.isEmpty()) {

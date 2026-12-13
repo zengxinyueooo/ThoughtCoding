@@ -8,6 +8,7 @@ import com.thoughtcoding.hook.HookResult;
 import com.thoughtcoding.model.ChatMessage;
 import com.thoughtcoding.model.ToolCall;
 import com.thoughtcoding.model.ToolResult;
+import com.thoughtcoding.model.ToolOutcome;
 import com.thoughtcoding.tool.ToolDispatcher;
 import com.thoughtcoding.tool.ToolRegistry;
 
@@ -46,7 +47,7 @@ public final class ToolExecutionPipeline {
     }
 
     /** 执行完整 Hook/工具链，但暂不写入历史，适用于并行执行后按原顺序汇总。 */
-    public Outcome execute(ToolCall call, CancelToken token, List<ChatMessage> history) {
+    public ToolOutcome execute(ToolCall call, CancelToken token, List<ChatMessage> history) {
         Objects.requireNonNull(call, "call");
         String invocationId = null;
         if (task != null) {
@@ -68,12 +69,10 @@ public final class ToolExecutionPipeline {
             trace.metadata("provider_call_id", call.getProviderCallId());
             if (call.getToolName() != null) trace.metadata("owner", registry.ownerOf(call.getToolName()));
             try {
-                Outcome outcome = executeInternal(call, token, history, invocationId);
+                ToolOutcome outcome = executeInternal(call, token, history, invocationId);
                 if (task != null) {
-                    String error = outcome.result().getError();
-                    boolean uncertain = !outcome.blocked() && !outcome.result().isSuccess() && ((token != null && token.isCancelled())
-                            || (error != null && (error.contains("超时") || error.contains("被中断")
-                            || error.contains("已取消"))));
+                    boolean uncertain = !outcome.blocked() && !outcome.result().isSuccess()
+                            && (outcome.result().isUncertain() || (token != null && token.isCancelled()));
                     task.complete(invocationId, outcome, uncertain);
                 }
                 trace.output(outcome.result().isSuccess()
@@ -92,7 +91,7 @@ public final class ToolExecutionPipeline {
         }
     }
 
-    private Outcome executeInternal(ToolCall call, CancelToken token, List<ChatMessage> history, String invocationId) {
+    private ToolOutcome executeInternal(ToolCall call, CancelToken token, List<ChatMessage> history, String invocationId) {
         Objects.requireNonNull(call, "call");
         List<ChatMessage> safeHistory = history != null ? history : Collections.emptyList();
 
@@ -101,25 +100,25 @@ public final class ToolExecutionPipeline {
         if (preResult.isBlocked()) {
             String message = preResult.message() != null
                     ? preResult.message() : "工具执行被阻止。";
-            return Outcome.blocked(ToolResult.error(message, 0));
+            return ToolOutcome.blocked(ToolResult.error(message, 0));
         }
 
-        if (token != null && token.isCancelled()) return Outcome.blocked(ToolResult.error("执行前已取消", 0));
+        if (token != null && token.isCancelled()) return ToolOutcome.blocked(ToolResult.error("执行前已取消", 0));
         if (task != null) task.started(invocationId);
         ToolResult result = dispatcher.dispatch(call, token, task, invocationId);
         hookRegistry.fire(HookContext.forPostTool(context, safeHistory, call, result));
-        return Outcome.executed(result);
+        return ToolOutcome.executed(result);
     }
 
     /** 执行完整管线，并立即为本次 provider tool call 写入恰好一条配对结果。 */
-    public Outcome executeAndRecord(ToolCall call, CancelToken token, List<ChatMessage> history) {
-        Outcome outcome = execute(call, token, history);
+    public ToolOutcome executeAndRecord(ToolCall call, CancelToken token, List<ChatMessage> history) {
+        ToolOutcome outcome = execute(call, token, history);
         recordResult(call, outcome, history);
         return outcome;
     }
 
     /** 将已完成的结果按统一格式写回历史；并行调用可在汇总线程按原调用顺序使用。 */
-    public void recordResult(ToolCall call, Outcome outcome, List<ChatMessage> history) {
+    public void recordResult(ToolCall call, ToolOutcome outcome, List<ChatMessage> history) {
         Objects.requireNonNull(call, "call");
         Objects.requireNonNull(outcome, "outcome");
         Objects.requireNonNull(history, "history");
@@ -141,36 +140,4 @@ public final class ToolExecutionPipeline {
         return "<tool_output tool=\"" + toolName + "\">\n" + body + "\n</tool_output>";
     }
 
-    /**
-     * 管线结果同时保留是否在 PreToolUse 阶段被阻断，便于不同 UI 做差异化展示。
-     */
-    public record Outcome(ToolResult result, boolean blocked) {
-        public Outcome {
-            Objects.requireNonNull(result, "result");
-        }
-
-        public static Outcome executed(ToolResult result) {
-            return new Outcome(result, false);
-        }
-
-        public static Outcome blocked(ToolResult result) {
-            return new Outcome(result, true);
-        }
-
-        public boolean isBlocked() {
-            return blocked;
-        }
-
-        /** 模型历史中的标准文本：阻断原因保持原文，执行失败统一带“执行失败”前缀。 */
-        public String historyText() {
-            if (blocked) {
-                return result.getError() != null ? result.getError() : "工具执行被阻止。";
-            }
-            if (result.isSuccess()) {
-                return result.getOutput() == null || result.getOutput().isBlank()
-                        ? "执行成功（无输出）。" : result.getOutput();
-            }
-            return "执行失败: " + (result.getError() != null ? result.getError() : "未知错误");
-        }
-    }
 }

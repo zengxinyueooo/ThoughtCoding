@@ -1,5 +1,6 @@
 package com.thoughtcoding.core;
 
+import com.thoughtcoding.model.ToolOutcome;
 import com.thoughtcoding.hook.DuplicateToolCallGuard;
 import com.thoughtcoding.hook.HookRegistry;
 import com.thoughtcoding.hook.HookResult;
@@ -42,7 +43,7 @@ class ToolExecutionPipelineTest {
         ToolExecutionPipeline pipeline = new ToolExecutionPipeline(null, hooks, tools);
         List<ChatMessage> history = new ArrayList<>();
 
-        ToolExecutionPipeline.Outcome outcome =
+        ToolOutcome outcome =
                 pipeline.executeAndRecord(call("echo", "call-1"), null, history);
 
         assertFalse(outcome.isBlocked());
@@ -72,7 +73,7 @@ class ToolExecutionPipelineTest {
         ToolExecutionPipeline pipeline = new ToolExecutionPipeline(null, hooks, tools);
         List<ChatMessage> history = new ArrayList<>();
 
-        ToolExecutionPipeline.Outcome outcome =
+        ToolOutcome outcome =
                 pipeline.executeAndRecord(call("write", "call-2"), null, history);
 
         assertTrue(outcome.isBlocked());
@@ -97,7 +98,7 @@ class ToolExecutionPipelineTest {
         ToolExecutionPipeline pipeline = new ToolExecutionPipeline(null, hooks, tools);
         List<ChatMessage> history = new ArrayList<>();
 
-        ToolExecutionPipeline.Outcome outcome =
+        ToolOutcome outcome =
                 pipeline.executeAndRecord(call("bash", "call-3"), null, history);
 
         assertFalse(outcome.result().isSuccess());
@@ -118,9 +119,9 @@ class ToolExecutionPipelineTest {
         ToolExecutionPipeline pipeline = new ToolExecutionPipeline(null, hooks, tools);
         List<ChatMessage> history = new ArrayList<>();
 
-        ToolExecutionPipeline.Outcome first =
+        ToolOutcome first =
                 pipeline.executeAndRecord(call("echo", "call-a"), null, history);
-        ToolExecutionPipeline.Outcome second =
+        ToolOutcome second =
                 pipeline.executeAndRecord(call("echo", "call-b"), null, history);
 
         assertFalse(first.isBlocked());

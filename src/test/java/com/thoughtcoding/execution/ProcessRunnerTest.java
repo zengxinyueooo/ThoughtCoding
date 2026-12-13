@@ -64,7 +64,9 @@ class ProcessRunnerTest {
         List<String> argv = new ArrayList<>();
         argv.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
         argv.add("-cp");
-        argv.add(Path.of("target/test-classes").toAbsolutePath().toString());
+        // The child loads this enclosing class, whose signature references the production cancellation API.
+        argv.add(Path.of("target/test-classes").toAbsolutePath() + java.io.File.pathSeparator
+                + Path.of("target/classes").toAbsolutePath());
         argv.add(Child.class.getName());
         argv.addAll(List.of(args));
         return new ProcessBuilder(argv);

@@ -18,7 +18,7 @@ import java.util.List;
  *
  * <p>线程安全：cancel 幂等；回调注册后若已取消则立即执行。
  */
-public class CancelToken {
+public class CancelToken implements com.thoughtcoding.model.Cancellation {
 
     private volatile boolean cancelled = false;
     private volatile boolean pauseRequested;
@@ -47,8 +47,8 @@ public class CancelToken {
             if (cancelled) {
                 return;
             }
-            cancelled = true;
             pauseRequested = pause;
+            cancelled = true; // Publish the reason before observers see cancellation.
             toRun = List.copyOf(actions);
             actions.clear();
         }

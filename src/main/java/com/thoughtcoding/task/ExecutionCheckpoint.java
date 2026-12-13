@@ -1,10 +1,10 @@
 package com.thoughtcoding.task;
 
+import com.thoughtcoding.model.ToolOutcome;
 import com.thoughtcoding.model.ChatMessage;
 import com.thoughtcoding.model.ToolCall;
 import com.thoughtcoding.model.ToolCallRef;
 import com.thoughtcoding.model.ToolResult;
-import com.thoughtcoding.core.ToolExecutionPipeline;
 
 import java.util.List;
 import java.util.Map;
@@ -61,9 +61,9 @@ public record ExecutionCheckpoint(int schemaVersion, TaskState task, String work
             return status == InvocationStatus.SUCCEEDED || status == InvocationStatus.FAILED;
         }
 
-        public ToolExecutionPipeline.Outcome outcome() {
+        public ToolOutcome outcome() {
             if (!finished()) throw new IllegalStateException("工具尚无确定结果: " + invocationId);
-            return new ToolExecutionPipeline.Outcome(new ToolResult(success, output, error, elapsedMs), blocked);
+            return new ToolOutcome(new ToolResult(success, output, error, elapsedMs), blocked);
         }
 
         public Invocation withStatus(InvocationStatus next) {
@@ -71,7 +71,7 @@ public record ExecutionCheckpoint(int schemaVersion, TaskState task, String work
                     success, output, error, elapsedMs, blocked);
         }
 
-        public Invocation withOutcome(ToolExecutionPipeline.Outcome outcome) {
+        public Invocation withOutcome(ToolOutcome outcome) {
             ToolResult r = outcome.result();
             return new Invocation(invocationId, providerCallId, toolName, parameters,
                     r.isSuccess() ? InvocationStatus.SUCCEEDED : InvocationStatus.FAILED,

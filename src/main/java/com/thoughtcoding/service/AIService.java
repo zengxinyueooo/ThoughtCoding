@@ -1,6 +1,7 @@
 package com.thoughtcoding.service;
 
 import com.thoughtcoding.model.ChatMessage;
+import com.thoughtcoding.model.Cancellation;
 import com.thoughtcoding.model.SubagentTurn;
 import com.thoughtcoding.model.ToolCall;
 
@@ -21,7 +22,7 @@ public interface AIService {
     }
 
     /** No writes to the supplied history. The caller commits only the completed response. */
-    SubagentTurn nextTurn(TurnRequest request, Consumer<String> tokens, com.thoughtcoding.core.CancelToken token);
+    SubagentTurn nextTurn(TurnRequest request, Consumer<String> tokens, Cancellation token);
 
 
     List<ChatMessage> chat(String input, List<ChatMessage> history, String modelName);
@@ -70,7 +71,7 @@ public interface AIService {
      */
     default SubagentTurn chatOnceForSubagent(String systemPrompt, List<ChatMessage> history,
                                              Consumer<String> tokenSink,
-                                             com.thoughtcoding.core.CancelToken token) {
+                                             Cancellation token) {
         return chatOnceForSubagent(systemPrompt, history, tokenSink);
     }
 
@@ -80,18 +81,18 @@ public interface AIService {
      */
     default List<ChatMessage> streamingChat(String input, List<ChatMessage> history,
                                             String modelName,
-                                            com.thoughtcoding.core.CancelToken token) {
+                                            Cancellation token) {
         return streamingChat(input, history, modelName);
     }
 
     /**
-     * 同 {@link #streamingChat(String, List, String, CancelToken)}，另带本轮召回的记忆正文：
+     * 同 {@link #streamingChat(String, List, String, Cancellation)}，另带本轮召回的记忆正文：
      * 由调用方（AgentLoop）沿调用链请求局部传递并注入消息尾部，不落共享可变状态，
      * 避免并行/后台回合串写。recalledMemories 为 null/blank 等价于无召回。
      */
     default List<ChatMessage> streamingChat(String input, List<ChatMessage> history,
                                             String modelName,
-                                            com.thoughtcoding.core.CancelToken token,
+                                            Cancellation token,
                                             String recalledMemories) {
         return streamingChat(input, history, modelName, token);
     }

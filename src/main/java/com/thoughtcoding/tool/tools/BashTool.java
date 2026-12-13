@@ -66,12 +66,12 @@ public class BashTool extends BaseTool {
             if (result.exitCode() != 0) return error("命令退出码 " + result.exitCode() + ":\n" + output, elapsed(start));
             return success(output.isBlank() ? "命令执行成功（无输出）" : output, elapsed(start));
         } catch (TimeoutException e) {
-            return error(e.getMessage() + "，已清理执行进程", elapsed(start));
+            return ToolResult.uncertain(ToolResult.Failure.TIMEOUT, e.getMessage() + "，已清理执行进程", elapsed(start));
         } catch (CancelledException e) {
-            return error("命令已被用户取消", elapsed(start));
+            return ToolResult.uncertain(ToolResult.Failure.CANCELLED, "命令已被用户取消", elapsed(start));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return error("命令执行已中断，已清理执行进程", elapsed(start));
+            return ToolResult.uncertain(ToolResult.Failure.INTERRUPTED, "命令执行已中断，已清理执行进程", elapsed(start));
         } catch (Exception e) {
             return error("命令执行失败: " + e.getMessage(), elapsed(start));
         }

@@ -80,6 +80,8 @@ public class ArchitectureProbeTest {
                 assertEquals(1, after.messages().stream().filter(m -> "user".equals(m.role())).count());
                 assertEquals(2, calls.get(), "Unanswered request must run again on resume");
                 assertEquals(1, replies);
+                assertTrue(after.messages().stream().noneMatch(msg -> msg.content() != null
+                        && (msg.content().contains("unfinished") || msg.content().contains("<task-state>"))));
             } finally { executor.shutdown(); }
         }
     }
@@ -95,6 +97,12 @@ public class ArchitectureProbeTest {
     }
 
     @Test void oversizedBatchWithTaskSummary() {
+        try (var scope = Sandbox.enterWorkspace(dir)) {
+            verifyOversizedBatch();
+        }
+    }
+
+    private void verifyOversizedBatch() {
         var cfg = new AppConfig();
         var ai = new AppConfig.AIConfig();
         ai.setMaxContextTokens(120000); // Keep L4 out of this L3 test.
@@ -109,6 +117,7 @@ public class ArchitectureProbeTest {
         System.out.printf("PROBE persisted plain=%d withTaskSummary=%d%n", plain, summary);
         assertEquals(1, plain);
         assertEquals(plain, summary);
+        assertTrue(Files.isDirectory(dir.resolve("transcripts/persisted")));
     }
     static int persisted(List<ChatMessage> messages) {
         return (int) messages.stream().filter(ChatMessage::isToolMessage)
@@ -184,6 +193,43 @@ public class ArchitectureProbeTest {
         } finally { server.stop(0); }
     }
 
+    @Test void subagentUsesSelectedModelAndBudgetsTemporaryReminders() throws Exception {
+        var config = new AppConfig();
+        var model = new AppConfig.ModelConfig();
+        model.setName("test-child");
+        model.setMaxTokens(321);
+        config.setDefaultModel("B");
+        config.setModels(Map.of("B",model));
+        var cm = mock(ContextManager.class);
+        var history = List.of(new ChatMessage("user", "durable"));
+        when(cm.getContextForAI(eq(history), anyInt(), eq("B"))).thenReturn(history);
+        var client = mock(StreamingChatModel.class);
+        doAnswer(inv -> {
+            ChatRequest request = inv.getArgument(0);
+            assertEquals(3, request.messages().size());
+            StreamingChatResponseHandler handler = inv.getArgument(1);
+            handler.onCompleteResponse(dev.langchain4j.model.chat.response.ChatResponse.builder()
+                    .aiMessage(dev.langchain4j.data.message.AiMessage.from("answer")).build());
+            return null;
+        }).when(client).chat(any(ChatRequest.class), any(StreamingChatResponseHandler.class));
+        var ai = new LangChainService(config, null, cm, client);
+        var request = new AIService.TurnRequest("B", true, "system", history, List.of("R".repeat(400)), null);
+        assertEquals("answer", ai.nextTurn(request, ignored -> {}, new CancelToken()).getText());
+        verify(cm).getContextForAI(eq(history), intThat(n -> n >= 421), eq("B"));
+        assertEquals(1, history.size());
+    }
+
+    @Test void noAdapterImportsFromCore() throws Exception {
+        Path base = Path.of("src/main/java/com/thoughtcoding");
+        for (String layer : List.of("task","execution","service","observability")) {
+            try (var files = Files.walk(base.resolve(layer))) {
+                for (var file : files.filter(f -> f.toString().endsWith(".java")).toList()) {
+                    assertFalse(Files.readString(file).contains("com.thoughtcoding.core."), file.toString());
+                }
+            }
+        }
+    }
+
     @Test void checkpointGrowth() throws Exception {
         try(var scope = Sandbox.enterWorkspace(dir)) {
             var store = new TaskStore(dir.resolve("tasks"));
@@ -200,7 +246,7 @@ public class ArchitectureProbeTest {
                     String invocation = run.checkpoint().batch().getFirst();
                     run.started(invocation);
                     String data = "%04d".formatted(i) + "X".repeat(8188);
-                    run.complete(invocation,ToolExecutionPipeline.Outcome.executed(ToolResult.success(data,0)),false);
+                    run.complete(invocation,ToolOutcome.executed(ToolResult.success(data,0)),false);
                     history.add(ChatMessage.toolResult(pid,"read",data));
                     run.boundary(ExecutionCheckpoint.Phase.TOOLS,history,i-1,0,false);
                     run.boundary(ExecutionCheckpoint.Phase.BEFORE_MODEL,history,i,0,false);

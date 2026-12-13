@@ -1,6 +1,6 @@
 package com.thoughtcoding.observability;
 
-import com.thoughtcoding.core.CancelToken;
+import com.thoughtcoding.model.Cancellation;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
@@ -17,7 +17,7 @@ public final class ModelTracing {
     private ModelTracing() {}
     public static void stream(StreamingChatModel model, ChatRequest request,
                               StreamingChatResponseHandler handler, String modelName,
-                              CancelToken token, CompletableFuture<?> completion) {
+                              Cancellation token, CompletableFuture<?> completion) {
         if (completion.isDone() || (token != null && token.isCancelled())) return;
         Context parent = Context.current();
         var observation = Telemetry.observation("llm.stream", "generation",

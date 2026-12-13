@@ -9,7 +9,6 @@ import com.thoughtcoding.security.Sandbox;
 import com.thoughtcoding.memory.MemoryStore;
 import com.thoughtcoding.model.ChatMessage;
 import com.thoughtcoding.skill.SkillRegistry;
-import com.thoughtcoding.util.FileUtils;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.openai.OpenAiChatModel;
@@ -75,7 +74,8 @@ public class ContextManager {
     /** 项目指令文件（CLAUDE.md/AGENTS.md）内容；null/空 = 未配置。启动时固定。 */
     private final String projectInstructions;
 
-    private OpenAiChatModel ChatModel;
+    private final java.util.concurrent.ConcurrentMap<String, OpenAiChatModel> summaryModels =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     public ContextManager(AppConfig appConfig, SkillRegistry skillRegistry, MemoryStore memoryStore) {
         this(appConfig, skillRegistry, memoryStore, null);
@@ -96,7 +96,6 @@ public class ContextManager {
                 .enable(SerializationFeature.INDENT_OUTPUT)
                 .disable(SerializationFeature.FAIL_ON_EMPTY_BEANS);
         loadConfiguration();
-        initializeChatModel();
     }
 
     /**
@@ -116,17 +115,6 @@ public class ContextManager {
                 ? ai.getMaxToolResultBytes() : this.maxContextTokens / 2;
         this.perResultPersistBytes = ai.getPerResultPersistBytes();
         this.l4KeepTail = ai.getL4KeepTail();
-    }
-
-    private void initializeChatModel() {
-        try {
-            AppConfig.ModelConfig modelConfig = appConfig.getModelConfig(appConfig.getDefaultModel());
-            if (modelConfig != null) {
-                this.ChatModel = createDeepSeekModel(modelConfig);
-            }
-        } catch (Exception e) {
-            System.err.println("初始化模型失败: " + e.getMessage());
-        }
     }
 
     /**
@@ -164,6 +152,10 @@ public class ContextManager {
      * @param reservedTokens system prompt、工具定义、召回正文和输出上限的估算 token
      */
     public List<ChatMessage> getContextForAI(List<ChatMessage> fullHistory, int reservedTokens) {
+        return getContextForAI(fullHistory, reservedTokens, null);
+    }
+
+    public List<ChatMessage> getContextForAI(List<ChatMessage> fullHistory, int reservedTokens, String model) {
         if (fullHistory == null || fullHistory.isEmpty()) {
             return new ArrayList<>();
         }
@@ -181,7 +173,7 @@ public class ContextManager {
         work = microCompact(work);       // L2：未读结果保留全文；已读里最近 N 条全文，更早占位（跳过 L3 已落盘标记）
 
         if (estimateTotalTokens(work) > historyBudget) {
-            work = compactHistory(work, fullHistory); // L4：LLM 摘要，返回新列表，只读 fullHistory
+            work = compactHistory(work, fullHistory, model); // L4：LLM 摘要，返回新列表，只读 fullHistory
         }
 
         // 硬截断兜底：L4 熔断（摘要连续失败）或摘要后仍超限时，机械丢弃最旧消息。
@@ -412,7 +404,7 @@ public class ContextManager {
             String fileName = safeName(sid) + "-" + safeName(id) + "-" + System.nanoTime() + ".txt";
             Path target = PERSISTED_DIR.resolve(fileName);
 
-            FileUtils.writeFile(target, content);
+            writeWorkspaceFile(target, content);
 
             String preview = content.length() > PREVIEW_CHARS
                     ? content.substring(0, PREVIEW_CHARS) : content;
@@ -594,8 +586,9 @@ public class ContextManager {
      * 构造并返回<b>全新列表</b>（[摘要消息] + 尾部）。绝不修改 {@code fullHistory}（只读它取 sessionId、写 transcript）。
      * 模型不可用或摘要失败时放弃 L4，原样返回 {@code work}。
      */
-    private List<ChatMessage> compactHistory(List<ChatMessage> work, List<ChatMessage> fullHistory) {
-        if (ChatModel == null) {
+    private List<ChatMessage> compactHistory(List<ChatMessage> work, List<ChatMessage> fullHistory, String model) {
+        String alias = model == null || model.isBlank() ? (appConfig == null ? null : appConfig.getDefaultModel()) : model;
+        if (alias == null || appConfig.getModelConfig(alias) == null) {
             return work; // 模型不可用 → 放弃 L4
         }
         if (consecutiveCompactFailures.get() >= MAX_CONSECUTIVE_COMPACT_FAILURES) {
@@ -622,7 +615,7 @@ public class ContextManager {
                     "1) What was accomplished, 2) Current state, 3) Key decisions made. " +
                     "Be concise but preserve critical details (file paths, tool outcomes, pending TODOs).\n\n" +
                     truncateConversation(toSummarize);
-            summary = callLlmForSummary(prompt);
+            summary = callLlmForSummary(prompt, alias);
         } catch (Exception e) {
             consecutiveCompactFailures.incrementAndGet();
             log.warn("L4 摘要失败({}/{})，放弃本次摘要: {}",
@@ -638,13 +631,28 @@ public class ContextManager {
         return out;
     }
 
+    private static void writeWorkspaceFile(Path relative, String content) throws IOException {
+        Path directory = Sandbox.workspaceRoot();
+        for (Path part : relative.getParent()) {
+            directory = directory.resolve(part);
+            if (!java.nio.file.Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                try { java.nio.file.Files.createDirectory(directory); }
+                catch (java.nio.file.FileAlreadyExistsException concurrent) { /* checked below */ }
+            }
+            if (!directory.toRealPath().startsWith(Sandbox.workspaceRoot()))
+                throw new IOException("上下文目录超出工作区");
+        }
+        java.nio.file.Files.writeString(directory.resolve(relative.getFileName()), content, StandardCharsets.UTF_8,
+                java.nio.file.StandardOpenOption.CREATE_NEW);
+    }
+
     /** 摘要前把完整原始对话落盘到 transcripts/，失败仅告警不阻断。 */
     private void writeTranscript(List<ChatMessage> fullHistory) {
         try {
             String sid = fullHistory.get(0).getSessionId();
             String name = "session-" + safeName(sid != null ? sid : "nosession")
                     + "-" + LocalDateTime.now().format(TS_FMT) + "-" + java.util.UUID.randomUUID() + ".json";
-            FileUtils.writeFile(TRANSCRIPT_DIR.resolve(name), objectMapper.writeValueAsString(fullHistory));
+            writeWorkspaceFile(TRANSCRIPT_DIR.resolve(name), objectMapper.writeValueAsString(fullHistory));
         } catch (Exception e) {
             log.warn("L4 transcript 落盘失败（不阻断摘要）: {}", e.getMessage());
         }
@@ -987,10 +995,11 @@ public class ContextManager {
         }
     }
 
-    private String callLlmForSummary(String prompt) {
+    private String callLlmForSummary(String prompt, String alias) {
+        var config = appConfig.getModelConfig(alias);
+        var client = summaryModels.computeIfAbsent(alias, ignored -> createDeepSeekModel(config));
         ChatResponse response = com.thoughtcoding.observability.ModelTracing.sync(
-                "context_summary", appConfig.getModelConfig(appConfig.getDefaultModel()).getName(),
-                prompt, () -> ChatModel.chat(UserMessage.from(prompt)));
+                "context_summary", config.getName(), prompt, () -> client.chat(UserMessage.from(prompt)));
         return response.aiMessage().text();
     }
 }

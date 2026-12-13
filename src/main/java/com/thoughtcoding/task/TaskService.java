@@ -1,6 +1,6 @@
 package com.thoughtcoding.task;
 
-import com.thoughtcoding.core.ToolExecutionPipeline;
+import com.thoughtcoding.model.ToolOutcome;
 import com.thoughtcoding.model.ChatMessage;
 import com.thoughtcoding.model.ToolCall;
 import com.thoughtcoding.security.Sandbox;
@@ -149,7 +149,7 @@ public final class TaskService {
             run.recoverUnfinished();
             Invocation invocation = run.invocation(invocationId);
             if (invocation.status() != InvocationStatus.UNKNOWN) throw new IllegalArgumentException("只能核验 UNKNOWN 调用");
-            run.complete(invocationId, ToolExecutionPipeline.Outcome.executed(success
+            run.complete(invocationId, ToolOutcome.executed(success
                     ? com.thoughtcoding.model.ToolResult.success("用户核验: " + evidence, 0)
                     : com.thoughtcoding.model.ToolResult.error("用户核验: " + evidence, 0)), false);
         }
@@ -322,7 +322,7 @@ public final class TaskService {
 
         public synchronized void started(String id) { replace(invocation(id).withStatus(InvocationStatus.STARTED), cp.fileHashes()); }
 
-        public synchronized void complete(String id, ToolExecutionPipeline.Outcome outcome, boolean uncertain) {
+        public synchronized void complete(String id, ToolOutcome outcome, boolean uncertain) {
             Invocation old = invocation(id);
             Invocation next = uncertain ? old.withStatus(InvocationStatus.UNKNOWN) : old.withOutcome(outcome);
             Map<String, String> hashes = new HashMap<>(cp.fileHashes());
@@ -351,7 +351,7 @@ public final class TaskService {
                             String result = "true".equals(child.metadata().get("background"))
                                     ? "后台子任务已登记: " + child.task().taskId() + "，使用 /task show 查看或 /task resume 续跑。"
                                     : child.metadata().get("result");
-                            replace(i.withOutcome(ToolExecutionPipeline.Outcome.executed(
+                            replace(i.withOutcome(ToolOutcome.executed(
                                     com.thoughtcoding.model.ToolResult.success(result, 0))), cp.fileHashes());
                             continue;
                         }

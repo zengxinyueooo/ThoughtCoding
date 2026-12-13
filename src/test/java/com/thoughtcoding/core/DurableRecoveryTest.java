@@ -84,6 +84,59 @@ class DurableRecoveryTest {
         assertEquals(1, tasks.pendingResults("session").size());
     }
 
+    @Test void journalUsesExplicitUncertaintyRatherThanDisplayText() {
+        String id = tasks.create("session", null, "objective", List.of());
+        tools.register(new BaseTool("synthetic", "test") {
+            public ToolResult execute(String input) {
+                return input.contains("known") ? ToolResult.error("参数无效，请检查超时设置", 0)
+                        : ToolResult.uncertain(ToolResult.Failure.TRANSPORT, "No response", 1);
+            }
+        });
+        try (var run = tasks.open(id, "session", false)) {
+            var pipeline = new ToolExecutionPipeline(context, new com.thoughtcoding.hook.HookRegistry(), tools, run);
+            for (String key : List.of("known", "lost")) {
+                var call = new ToolCall("synthetic", Map.of("case", key), null, false, 0, false, key);
+                run.prepare(List.of(call), List.of());
+                pipeline.execute(call, new CancelToken(), List.of());
+                assertEquals(key.equals("lost"), run.hasUnknown());
+            }
+        }
+    }
+
+    @Test void committedAnswerSurvivesPauseWithoutAnotherRequest() {
+        var id = tasks.create("session", null, "objective", List.of());
+        try (var run = tasks.open(id, "session", false)) {
+            run.boundary(ExecutionCheckpoint.Phase.AFTER_MODEL, List.of(new ChatMessage("user", "objective"),
+                    new ChatMessage("assistant", "already answered")), 0, 0, false);
+            run.status(TaskStatus.PAUSED, "USER_PAUSED");
+        }
+        assertTrue(new AgentLoop(context, "session", "test").resumeTask(id, new CancelToken()));
+        verify(ai, never()).nextTurn(any(), any(), any());
+        assertEquals("already answered", tasks.store().load(id).messages().getLast().content());
+    }
+
+    @Test void repairLegacyPausedCheckpointWithoutAnAnswer() {
+        var id = tasks.create("session", null, "objective", List.of());
+        try (var run = tasks.open(id, "session", false)) {
+            run.boundary(ExecutionCheckpoint.Phase.AFTER_MODEL,
+                    List.of(new ChatMessage("user", "objective")), 0, 0, false);
+            run.status(TaskStatus.PAUSED, "USER_PAUSED");
+        }
+        when(ai.nextTurn(any(), any(), any())).thenReturn(new SubagentTurn("answer", List.of()));
+        assertTrue(new AgentLoop(context, "session", "test").resumeTask(id, new CancelToken()));
+        verify(ai).nextTurn(any(), any(), any());
+        assertEquals("answer", tasks.store().load(id).messages().getLast().content());
+    }
+
+    @Test void durableChildInheritsParentModelAlias() {
+        String id = tasks.create("session", null, "objective", List.of());
+        try (var run = tasks.open(id, "session", false)) {
+            run.metadata(Map.of("modelName","B"));
+            String child = tasks.createChild(run, "inv", "objective", "child", true, false);
+            assertEquals("B", tasks.store().load(child).metadata().get("modelName"));
+        }
+    }
+
     @Test void rejectedJournalCommitPreventsToolExecution() {
         AtomicInteger calls = readTool();
         String id = tasks.create("session", null, "objective", List.of());
@@ -116,7 +169,7 @@ class DurableRecoveryTest {
                     new ToolCall("read", Map.of("offset", 1), null, false, 0, false, "b")), batchHistory());
             String first = run.checkpoint().batch().getFirst();
             run.started(first);
-            run.complete(first, ToolExecutionPipeline.Outcome.executed(ToolResult.success("already done", 0)), false);
+            run.complete(first, ToolOutcome.executed(ToolResult.success("already done", 0)), false);
             // Simulate a crash after the result commit but before appending its history message.
         }
     }

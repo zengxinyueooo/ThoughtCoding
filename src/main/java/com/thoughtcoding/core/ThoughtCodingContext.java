@@ -229,7 +229,7 @@ public class ThoughtCodingContext implements AutoCloseable {
         try {
             // 子Agent 工具需持有已构建好的 context；ToolRegistry 是同一可变实例，
             // LangChainService 每次请求都会读取最新 ToolSpecification。
-            context.getToolRegistry().register(new SubAgentTool(context));
+            context.getToolRegistry().register(new SubAgentTool(new SubAgentDispatch(context)));
 
             // 外部进程连接放在 Context 构建之后；后续初始化若失败，可由 close() 统一回收。
             if (mcpConfig != null && mcpConfig.isEnabled()) {

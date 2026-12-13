@@ -1,6 +1,6 @@
 package com.thoughtcoding.execution;
 
-import com.thoughtcoding.core.CancelToken;
+import com.thoughtcoding.model.Cancellation;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -16,7 +16,7 @@ public final class ProcessRunner {
 
     private ProcessRunner() {}
 
-    public static CommandExecutor.Result run(ProcessBuilder builder, int seconds, CancelToken token)
+    public static CommandExecutor.Result run(ProcessBuilder builder, int seconds, Cancellation token)
             throws IOException, InterruptedException, TimeoutException {
         if (token != null) token.check();
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();

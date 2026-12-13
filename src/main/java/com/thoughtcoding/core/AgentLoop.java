@@ -1,5 +1,6 @@
 package com.thoughtcoding.core;
 
+import com.thoughtcoding.model.ToolOutcome;
 import com.thoughtcoding.observability.Telemetry;
 
 import com.thoughtcoding.config.AppConfig;
@@ -262,7 +263,7 @@ public class AgentLoop {
                     if (task != null) task.boundary(Phase.BEFORE_MODEL, history,
                             task.checkpoint().iterations(), 0, false);
                 }
-                if (task != null && task.checkpoint().phase() != Phase.TOOLS) task.receiveResults(history);
+                if (task != null && task.checkpoint().phase() == Phase.BEFORE_MODEL) task.receiveResults(history);
 
                 // ── 记忆：本轮开始前 LLM 召回相关记忆；正文沿调用链请求局部传递（同 CancelToken 模式），
                 // 不落 ContextManager 共享字段，避免并行/后台回合互相串写 ──
@@ -362,7 +363,9 @@ public class AgentLoop {
         ToolExecutionPipeline pipeline = task == null ? toolPipeline
                 : new ToolExecutionPipeline(context, hookRegistry, context.getToolRegistry(), task);
         boolean resumeBatch = task != null && resume && task.checkpoint().phase() == Phase.TOOLS;
-        boolean resumeResponse = task != null && resume && task.checkpoint().phase() == Phase.AFTER_MODEL;
+        // Older builds could mark a paused request AFTER_MODEL without receiving an answer.
+        boolean resumeResponse = task != null && resume && task.checkpoint().phase() == Phase.AFTER_MODEL
+                && !history.isEmpty() && history.getLast().isAssistantMessage() && !history.getLast().hasToolCalls();
 
         while (true) {
             List<ToolCall> pendingToolCalls = new ArrayList<>();
@@ -442,7 +445,7 @@ public class AgentLoop {
 
             // ── 批内 subAgent 并行：≥2 个 subAgent 调用时预执行（虚拟线程），
             //    其余工具保持串行。结果按调用实例暂存，下面按原顺序统一回喂。
-            Map<ToolCall, ToolExecutionPipeline.Outcome> parallelResults =
+            Map<ToolCall, ToolOutcome> parallelResults =
                     preExecuteSubAgents(batch, token, pipeline);
 
             boolean cancelled = false;
@@ -461,7 +464,7 @@ public class AgentLoop {
 
                 // 共享工具管线：PreToolUse → dispatch → PostToolUse。
                 // 并行路径已在任务线程执行管线，此处仅按原调用顺序汇总。
-                ToolExecutionPipeline.Outcome outcome;
+                ToolOutcome outcome;
                 if (parallelResults.containsKey(call)) {
                     outcome = parallelResults.get(call);
                 } else {
@@ -539,7 +542,7 @@ public class AgentLoop {
      *
      * @return 调用实例 → 结果；串行路径（0/1 个 subAgent）返回空 Map
      */
-    private Map<ToolCall, ToolExecutionPipeline.Outcome> preExecuteSubAgents(
+    private Map<ToolCall, ToolOutcome> preExecuteSubAgents(
             List<ToolCall> batch, CancelToken token, ToolExecutionPipeline pipeline) {
         List<ToolCall> subCalls = new ArrayList<>();
         for (ToolCall c : batch) {
@@ -547,14 +550,14 @@ public class AgentLoop {
                 subCalls.add(c);
             }
         }
-        Map<ToolCall, ToolExecutionPipeline.Outcome> results = new java.util.IdentityHashMap<>();
+        Map<ToolCall, ToolOutcome> results = new java.util.IdentityHashMap<>();
         if (subCalls.size() < 2) {
             return results;
         }
 
         context.getUi().displayInfo("🚀 " + subCalls.size() + " 个子Agent并行执行中...");
 
-        List<java.util.concurrent.Future<ToolExecutionPipeline.Outcome>> futures = new ArrayList<>();
+        List<java.util.concurrent.Future<ToolOutcome>> futures = new ArrayList<>();
         for (ToolCall c : subCalls) {
             futures.add(context.getSubAgentExecutor().submitForeground(
                     () -> pipeline.execute(c, token, history)));

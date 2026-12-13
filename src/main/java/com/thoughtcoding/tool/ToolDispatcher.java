@@ -123,17 +123,17 @@ public class ToolDispatcher {
             return result;
         } catch (TimeoutException e) {
             future.cancel(true);
-            return ToolResult.error("工具执行超时 [" + toolName + "]（超过 "
+            return ToolResult.uncertain(ToolResult.Failure.TIMEOUT, "工具执行超时 [" + toolName + "]（超过 "
                             + (timeoutMs / 1000) + "s，已中断）。"
                             + "若任务本身耗时长，请拆分为更小的步骤分批执行。",
                     elapsedSince(start));
         } catch (CancellationException e) {
-            return ToolResult.error("工具执行已取消 [" + toolName + "]。", elapsedSince(start));
+            return ToolResult.uncertain(ToolResult.Failure.CANCELLED, "工具执行已取消 [" + toolName + "]。", elapsedSince(start));
         } catch (ExecutionException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             if (cause instanceof com.thoughtcoding.task.TaskPersistenceException persistence) throw persistence;
             if (cause instanceof CancelledException cancelled) {
-                return ToolResult.error("工具执行已取消 [" + toolName + "]: " + exceptionMessage(cancelled),
+                return ToolResult.uncertain(ToolResult.Failure.CANCELLED, "工具执行已取消 [" + toolName + "]: " + exceptionMessage(cancelled),
                         elapsedSince(start));
             }
             return ToolResult.error("工具执行异常 [" + toolName + "]: " + exceptionMessageOf(cause),
@@ -141,7 +141,7 @@ public class ToolDispatcher {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             future.cancel(true);
-            return ToolResult.error("工具执行被中断 [" + toolName + "]。", elapsedSince(start));
+            return ToolResult.uncertain(ToolResult.Failure.INTERRUPTED, "工具执行被中断 [" + toolName + "]。", elapsedSince(start));
         }
     }
 

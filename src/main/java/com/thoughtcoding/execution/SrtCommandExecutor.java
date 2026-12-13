@@ -2,7 +2,7 @@ package com.thoughtcoding.execution;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.thoughtcoding.config.ShellSandboxConfig;
-import com.thoughtcoding.core.CancelToken;
+import com.thoughtcoding.model.Cancellation;
 import java.io.IOException;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -84,7 +84,7 @@ public final class SrtCommandExecutor implements CommandExecutor {
     }
 
     @Override
-    public Result execute(String command, Path workspace, int timeoutSeconds, CancelToken token) throws Exception {
+    public Result execute(String command, Path workspace, int timeoutSeconds, Cancellation token) throws Exception {
         if (token != null) token.check();
         // SRT can otherwise warn and weaken Unix-socket protection when this helper disappears.
         executable(seccomp);

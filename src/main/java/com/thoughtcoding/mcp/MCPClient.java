@@ -276,8 +276,13 @@ public class MCPClient {
         );
 
         synchronized (requestLock) {
-            sendRequest(request);
-            MCPResponse response = readResponse(request.getId(), 30000);
+            MCPResponse response;
+            try {
+                sendRequest(request);
+                response = readResponse(request.getId(), 30000);
+            } catch (IOException failure) {
+                throw new DeliveryException(failure);
+            }
 
             if (response != null) {
                 if (response.getError() != null) {
@@ -293,7 +298,12 @@ public class MCPClient {
             }
         }
 
-        throw new IOException("工具调用无响应");
+        throw new DeliveryException(new IOException("工具调用无响应"));
+    }
+
+    /** The request may have reached the server. A protocol business error is a known result. */
+    static final class DeliveryException extends IOException {
+        DeliveryException(IOException cause) { super(cause.getMessage(), cause); }
     }
 
     private void sendRequest(MCPRequest request) throws IOException {

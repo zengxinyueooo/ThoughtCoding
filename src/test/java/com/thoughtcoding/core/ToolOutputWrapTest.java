@@ -1,5 +1,6 @@
 package com.thoughtcoding.core;
 
+import com.thoughtcoding.model.ToolOutcome;
 import com.thoughtcoding.model.ChatMessage;
 import com.thoughtcoding.model.ToolCall;
 import com.thoughtcoding.model.ToolResult;
@@ -26,7 +27,7 @@ class ToolOutputWrapTest {
 
     @Test
     void 成功结果被包裹且保留原文() {
-        ToolExecutionPipeline.Outcome outcome = ToolExecutionPipeline.Outcome.executed(
+        ToolOutcome outcome = ToolOutcome.executed(
                 ToolResult.success("hello world", 1));
         StringBuilder sb = new StringBuilder();
         String wrapped = ToolExecutionPipeline.wrapToolOutput("bash", outcome.historyText());
@@ -39,7 +40,7 @@ class ToolOutputWrapTest {
 
     @Test
     void 失败结果同样被包裹() {
-        ToolExecutionPipeline.Outcome outcome = ToolExecutionPipeline.Outcome.executed(
+        ToolOutcome outcome = ToolOutcome.executed(
                 ToolResult.error("命令退出码 1", 5));
         String wrapped = ToolExecutionPipeline.wrapToolOutput("bash", outcome.historyText());
         assertTrue(wrapped.contains("<tool_output tool=\"bash\">"));
@@ -48,7 +49,7 @@ class ToolOutputWrapTest {
 
     @Test
     void recordResult写入历史的都是包裹后的内容() {
-        ToolExecutionPipeline.Outcome outcome = ToolExecutionPipeline.Outcome.executed(
+        ToolOutcome outcome = ToolOutcome.executed(
                 ToolResult.success("file content here", 1));
         List<ChatMessage> history = new ArrayList<>();
         ToolCall call = call("read");

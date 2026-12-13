@@ -72,6 +72,8 @@ public class MCPService {
                         Object result = callTool(serverName, mcpTool.getName(), parameters);
                         return success(result != null ? result.toString() : "执行成功");
                     } catch (Exception e) {
+                        if (e.getCause() instanceof MCPClient.DeliveryException)
+                            return ToolResult.uncertain(ToolResult.Failure.TRANSPORT, e.getMessage(), 0);
                         return error("工具执行失败: " + e.getMessage());
                     }
                 }
