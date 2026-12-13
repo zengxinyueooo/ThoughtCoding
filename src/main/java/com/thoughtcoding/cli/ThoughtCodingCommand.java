@@ -212,8 +212,7 @@ public class ThoughtCodingCommand implements Callable<Integer> {
 
                     // 处理AI响应，协调整个处理流程
                     currentAgentLoop.processInput(prompt);
-
-                    return 0;
+                    return currentAgentLoop.hasExecutionFailed() ? 1 : 0;
                 } catch (Exception e) {
                     context.getUi().displayError("Failed to process prompt: " + e.getMessage());
                     e.printStackTrace();

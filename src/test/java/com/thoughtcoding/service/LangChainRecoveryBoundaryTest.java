@@ -2,66 +2,76 @@ package com.thoughtcoding.service;
 
 import com.thoughtcoding.config.AppConfig;
 import com.thoughtcoding.core.CancelToken;
+import com.thoughtcoding.model.ChatMessage;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import org.junit.jupiter.api.Test;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicReference;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class LangChainRecoveryBoundaryTest {
-    @Test void abandonedRequestCannotDeliverLateMessagesOrTools() throws Exception {
-        Fixture f = new Fixture();
-        f.invoke();
-        f.completion.cancel(true);
-        f.callback.get().onPartialResponse("late text");
-        f.callback.get().onCompleteResponse(mock(ChatResponse.class));
-        f.callback.get().onError(new IllegalStateException("late error"));
-        verifyNoInteractions(f.handler);
+    private final StreamingChatModel model = mock(StreamingChatModel.class);
+    private final CancelToken token = new CancelToken();
+    private final ChatResponse lateResponse = mock(ChatResponse.class);
+    private final List<String> displayed = new ArrayList<>();
+    private final List<ChatMessage> history = new ArrayList<>(List.of(new ChatMessage("user", "test")));
+
+    @Test void abandonedRequestCannotDeliverLateMessagesOrTools() {
+        invoke(handler -> {
+            token.cancel();
+            handler.onPartialResponse("late text");
+            handler.onCompleteResponse(lateResponse);
+            handler.onError(new IllegalStateException("late error"));
+        });
+        assertTrue(displayed.isEmpty());
     }
 
-    @Test void failedAttemptCannotLaterDeliverAResponseDuringRetry() throws Exception {
-        Fixture f = new Fixture();
-        f.invoke();
-        RuntimeException failure = new IllegalStateException("retryable failure");
-        f.callback.get().onError(failure);
-        f.callback.get().onCompleteResponse(mock(ChatResponse.class));
-        f.callback.get().onPartialResponse("late text");
-        verify(f.handler).onError(failure);
-        verifyNoMoreInteractions(f.handler);
+    @Test void failedAttemptCannotLaterDeliverAResponseDuringRetry() {
+        invoke(handler -> {
+            handler.onError(new IllegalStateException("429 rate limit"));
+            try {
+                handler.onCompleteResponse(lateResponse);
+                handler.onPartialResponse("late text");
+            } finally {
+                token.cancel(); // Stop the scheduled retry without waiting for the backoff.
+            }
+        });
+        assertEquals(1, displayed.size());
+        assertTrue(displayed.getFirst().contains("重试"));
     }
 
-    @Test void alreadyCancelledRequestNeverStarts() throws Exception {
-        Fixture f = new Fixture();
-        f.token.cancel();
-        f.invoke();
-        verifyNoInteractions(f.model, f.handler);
+    @Test void alreadyCancelledRequestNeverStarts() {
+        token.cancel();
+        invoke(handler -> fail("Cancelled request reached the provider"));
+        verifyNoInteractions(model);
+        assertTrue(displayed.isEmpty());
     }
 
-    private static final class Fixture {
-        final StreamingChatModel model = mock(StreamingChatModel.class);
-        final StreamingChatResponseHandler handler = mock(StreamingChatResponseHandler.class);
-        final CompletableFuture<Void> completion = new CompletableFuture<>();
-        final CancelToken token = new CancelToken();
-        final AtomicReference<StreamingChatResponseHandler> callback = new AtomicReference<>();
-        final LangChainService service = new LangChainService(mock(AppConfig.class), null, null);
-
-        Fixture() throws Exception {
-            var field = LangChainService.class.getDeclaredField("streamingChatModel");
-            field.setAccessible(true);
-            field.set(service, model);
-            doAnswer(invocation -> { callback.set(invocation.getArgument(1)); return null; })
-                    .when(model).chat(any(ChatRequest.class), any(StreamingChatResponseHandler.class));
-        }
-
-        void invoke() throws Exception {
-            var method = LangChainService.class.getDeclaredMethod("guardedStream", ChatRequest.class,
-                    StreamingChatResponseHandler.class, CancelToken.class, CompletableFuture.class);
-            method.setAccessible(true);
-            method.invoke(service, mock(ChatRequest.class), handler, token, completion);
-        }
+    private void invoke(Consumer<StreamingChatResponseHandler> attempt) {
+        var config = new AppConfig();
+        var settings = new AppConfig.ModelConfig();
+        settings.setName("test");
+        config.setModels(Map.of("test", settings));
+        config.setDefaultModel("test");
+        var service = new LangChainService(config, null, null, model);
+        service.setMessageHandler(message -> displayed.add(message.getContent()));
+        service.setToolCallHandler(call -> fail("Unexpected tool call"));
+        doAnswer(inv -> {
+            attempt.accept(inv.getArgument(1));
+            return null;
+        }).when(model).chat(any(ChatRequest.class), any(StreamingChatResponseHandler.class));
+        service.streamingChat(null, history, "test", token, null);
+        assertEquals(1, history.size());
+        assertFalse(service.isGenerating());
+        verifyNoInteractions(lateResponse);
     }
 }

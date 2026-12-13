@@ -23,6 +23,7 @@ public class MCPClient {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private Process process;
     private BufferedReader reader;
+    private final StringBuilder pendingLine = new StringBuilder();
     private BufferedWriter writer;
     private final Map<String, MCPTool> availableTools = new ConcurrentHashMap<>();
     private final Deque<String> recentErrorOutput = new ArrayDeque<>();
@@ -69,6 +70,7 @@ public class MCPClient {
             // 🔥 启动错误流监控（只监控错误，不影响主输出）
             startErrorMonitoring();
 
+            pendingLine.setLength(0);
             reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
             writer = new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
 
@@ -217,7 +219,7 @@ public class MCPClient {
 
             // 读取并记录所有输出，用于调试
             log.debug("等待MCP服务器响应...");
-            MCPResponse response = readResponse(15000);
+            MCPResponse response = readResponse(request.getId(), 15000);
 
             if (response != null) {
                 log.debug("收到初始化响应: {}", response);
@@ -241,7 +243,7 @@ public class MCPClient {
         MCPRequest request = new MCPRequest("tools/list", Map.of());
         sendRequest(request);
 
-        MCPResponse response = readResponse(3000);
+        MCPResponse response = readResponse(request.getId(), 3000);
         if (response != null && response.getResult() != null) {
             Map<String, Object> result = (Map<String, Object>) response.getResult();
             List<Map<String, Object>> toolsList = (List<Map<String, Object>>) result.get("tools");
@@ -260,14 +262,7 @@ public class MCPClient {
         }
     }
 
-    /**
-     * 同一 server 的请求串行锁。
-     *
-     * <p><b>串话修复（最小方案）</b>：{@link #readResponse} 按行读下一条响应、不按请求 id 匹配，
-     * 并发调用同一 server 的两个工具会互相读走对方的响应。在 id 多路复用重构之前，
-     * 先以 per-client 锁保证同一 server 同时只有一个 in-flight 请求——
-     * MCP 调用频率低（工具调用非吞吐敏感），串行的代价可忽略，正确性优先。
-     */
+    // One outstanding request per server. Late responses still need ID checks.
     private final Object requestLock = new Object();
 
     public Object callTool(String toolName, Map<String, Object> arguments) throws IOException {
@@ -282,7 +277,7 @@ public class MCPClient {
 
         synchronized (requestLock) {
             sendRequest(request);
-            MCPResponse response = readResponse(30000);
+            MCPResponse response = readResponse(request.getId(), 30000);
 
             if (response != null) {
                 if (response.getError() != null) {
@@ -309,77 +304,40 @@ public class MCPClient {
         log.debug("发送MCP请求[{}]: {}", serverName, json);
     }
 
-    private MCPResponse readResponse(long timeoutMs) throws IOException {
-        long startTime = System.currentTimeMillis();
-        int attemptCount = 0;
-
-        log.debug("⏳ 开始等待响应，超时时间: {}ms", timeoutMs);
-
-        while (System.currentTimeMillis() - startTime < timeoutMs) {
+    MCPResponse readResponse(String expectedId, long timeoutMs) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() - deadline < 0) {
+            if (Thread.currentThread().isInterrupted()) throw new IOException("读取响应被中断");
+            if (!reader.ready()) {
+                if (process != null && !process.isAlive()) throw new IOException("MCP进程异常退出");
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("读取响应被中断", interrupted);
+                }
+                continue;
+            }
+            // A partial line must not defeat the timeout by blocking readLine().
+            int ch = reader.read();
+            if (ch == -1) throw new EOFException("MCP 响应流已关闭");
+            if (ch != '\n') {
+                pendingLine.append((char) ch);
+                continue;
+            }
+            String line = pendingLine.toString().strip();
+            pendingLine.setLength(0);
+            if (line.isEmpty()) continue;
             try {
-                attemptCount++;
-
-                // 检查进程状态
-                if (process != null && !process.isAlive()) {
-                    int exitCode = process.exitValue();
-                    log.error("❌ MCP进程已退出，退出码: {}", exitCode);
-                    logRecentErrorOutput();
-                    throw new IOException("MCP进程异常退出");
-                }
-
-                // 非阻塞检查是否有数据可读
-                if (reader.ready()) {
-                    String line = reader.readLine();
-                    if (line != null) {
-                        line = line.trim();
-                        if (!line.isEmpty()) {
-                            log.debug("📨 收到数据 [尝试#{}]: {}", attemptCount, line);
-
-                            // 尝试解析为 JSON
-                            try {
-                                MCPResponse response = objectMapper.readValue(line, MCPResponse.class);
-                                log.debug("✅ 成功解析MCP响应 (耗时: {}ms)", System.currentTimeMillis() - startTime);
-                                return response;
-                            } catch (Exception e) {
-                                log.warn("⚠️ 响应不是有效JSON，继续等待: {}", line);
-                            }
-                        }
-                    }
-                } else {
-                    // 每500ms输出一次等待状态
-                    if (attemptCount % 5 == 0) {
-                        long elapsed = System.currentTimeMillis() - startTime;
-                        log.debug("⏳ 等待中... (已等待 {}ms / {}ms)", elapsed, timeoutMs);
-                    }
-                }
-
-                Thread.sleep(100);
-
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                log.error("❌ 读取响应被中断");
-                throw new IOException("读取响应被中断");
+                var node = objectMapper.readTree(line);
+                if (node.has("method") || !node.path("id").isTextual()
+                        || !expectedId.equals(node.path("id").textValue())) continue;
+                return objectMapper.treeToValue(node, MCPResponse.class);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+                log.debug("忽略无法解析的 MCP 消息");
             }
         }
-
-        // 超时
-        long totalTime = System.currentTimeMillis() - startTime;
-        log.error("❌ 读取响应超时！总等待时间: {}ms, 尝试次数: {}", totalTime, attemptCount);
-        logRecentErrorOutput();
-
-        // 尝试最后一次读取
-        try {
-            if (reader.ready()) {
-                String line = reader.readLine();
-                if (line != null && !line.trim().isEmpty()) {
-                    log.error("❌ 超时前收到的最后数据: {}", line);
-                }
-            }
-        } catch (Exception e) {
-            // 忽略
-        }
-
-        throw new IOException("读取响应超时 (等待了 " + totalTime + "ms)");
+        throw new IOException("读取响应超时 (等待了 " + timeoutMs + "ms)");
     }
 
     private void logRecentErrorOutput() {

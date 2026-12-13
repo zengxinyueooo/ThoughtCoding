@@ -36,7 +36,10 @@ public class LangChainService implements AIService {
     private final ToolRegistry toolRegistry;   // 用于生成 ToolSpecification
     private Consumer<ChatMessage> messageHandler;
     private Consumer<ToolCall> toolCallHandler;
-    private StreamingChatModel streamingChatModel;
+    private record ModelRoute(StreamingChatModel client, String name, int outputTokens) {}
+    private final java.util.concurrent.ConcurrentMap<String, ModelRoute> routes =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile CompletableFuture<SubagentTurn> activeMain;
 
     // 生成状态
     private volatile boolean isGenerating = false;
@@ -54,18 +57,25 @@ public class LangChainService implements AIService {
         this.appConfig = appConfig;
         this.toolRegistry = toolRegistry;
         this.contextManager = contextManager;
-        initializeChatModel();
     }
 
-    private void initializeChatModel() {
-        try {
-            AppConfig.ModelConfig modelConfig = appConfig.getModelConfig(appConfig.getDefaultModel());
-            if (modelConfig != null) {
-                this.streamingChatModel = createDeepSeekModel(modelConfig);
-            }
-        } catch (Exception e) {
-            System.err.println("初始化模型失败: " + e.getMessage());
-        }
+    private ModelRoute resolveModel(String alias) {
+        String key = alias == null || alias.isBlank() ? appConfig.getDefaultModel() : alias;
+        if (key == null || appConfig.getModelConfig(key) == null)
+            throw new IllegalArgumentException("未知模型，请检查 models 配置: " + key);
+        return routes.computeIfAbsent(key, k -> {
+            var config = appConfig.getModelConfig(k);
+            int reserve = config.getMaxTokens() == null ? 0 : Math.max(0, config.getMaxTokens());
+            return new ModelRoute(createDeepSeekModel(config), config.getName(), reserve);
+        });
+    }
+
+    public LangChainService(AppConfig config, ToolRegistry tools, ContextManager context,
+                            StreamingChatModel defaultClient) {
+        this(config, tools, context);
+        var model = config.getModelConfig(config.getDefaultModel());
+        routes.put(config.getDefaultModel(), new ModelRoute(defaultClient, model.getName(),
+                model.getMaxTokens() == null ? 0 : model.getMaxTokens()));
     }
 
     private StreamingChatModel createDeepSeekModel(AppConfig.ModelConfig config) {
@@ -103,221 +113,34 @@ public class LangChainService implements AIService {
         if (messageHandler == null) {
             throw new IllegalStateException("Message handler not set");
         }
-        if (streamingChatModel == null) {
-            throw new IllegalStateException("DeepSeek model not initialized. Please check your configuration.");
+        ModelRoute route = resolveModel(modelName);
+        var specs = currentToolSpecifications();
+        var messages = prepareMessages(input, history, recalledMemories, specs, route);
+        SubagentTurn turn = request(route, messages, specs, part ->
+                messageHandler.accept(new ChatMessage("assistant", part)), token, true);
+        if (turn.isFailed()) {
+            if (token != null && token.isCancelled()) return history;
+            throw new IllegalStateException(turn.getText());
         }
-
-        isGenerating = true;
-        Telemetry.logicalCall();
-        shouldStop = false;
-
-        final CompletableFuture<Void> completionFuture = new CompletableFuture<>();
-
-        // 取消传播：token 触发时提前完成 future，让下面的 get() 立即返回。
-        // 已知限制：langchain4j 不暴露底层 okhttp 调用的取消，HTTP 流由 SDK 自然收尾；
-        // ModelTracing 会丢弃等待结束后的迟到回调，避免污染历史或重复结束 Span。
-        if (token != null) {
-            token.onCancel(() -> completionFuture.complete(null));
-        }
-
-        try {
-            List<dev.langchain4j.agent.tool.ToolSpecification> specs = currentToolSpecifications();
-            List<dev.langchain4j.data.message.ChatMessage> messages =
-                    prepareMessages(input, history, recalledMemories, specs);
-
-            streamingChatNative(messages, specs, history, completionFuture, token);
-
-            // 等待流式响应完成（最多 5 分钟，含限流重试的退避时间）
-            try {
-                completionFuture.get(5, TimeUnit.MINUTES);
-            } catch (java.util.concurrent.TimeoutException e) {
-                Telemetry.taskStatus("timeout");
-                Telemetry.currentStatus("timeout");
-                completionFuture.cancel(true);
-                throw new IllegalStateException("流式响应超时", e);
-            } catch (Exception e) {
-                completionFuture.cancel(true);
-                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
-                if (token == null || !token.isCancelled()) {
-                    Telemetry.taskStatus("error");
-                    Telemetry.currentStatus("error");
-                }
-                throw new IllegalStateException("等待流式响应失败", e);
+        // Apply the winning response on the caller thread. Late callbacks never mutate history.
+        if (turn.hasToolCalls()) {
+            history.add(ChatMessage.assistantWithToolCalls(turn.getText(), turn.getToolCalls()));
+            for (ToolCallRef ref : turn.getToolCalls()) {
+                if (toolCallHandler != null) toolCallHandler.accept(new ToolCall(ref.getName(),
+                        parseArguments(ref.getArguments()), null, false, 0, false, ref.getId()));
             }
-
-        } catch (Exception e) {
-            isGenerating = false;
-            shouldStop = false;
-            Telemetry.taskStatus("error");
-            Telemetry.currentStatus("error");
-            System.err.println("❌ Service error: " + e.getMessage());
-            throw new IllegalStateException("服务暂时不可用: " + e.getMessage(), e);
+        } else if (!turn.getText().isBlank()) {
+            history.add(new ChatMessage("assistant", turn.getText()));
         }
-
         return history;
     }
 
-    /**
-     * 原生 function calling：带 ToolSpecification 发起请求，在 onCompleteResponse 读取结构化工具请求。
-     * 限流/瞬时网络错误由 {@link RetryingStreamHandler} 自动退避重发，收敛失败才走错误路径。
-     */
-    private void streamingChatNative(
-            List<dev.langchain4j.data.message.ChatMessage> messages,
-            List<dev.langchain4j.agent.tool.ToolSpecification> specs,
-            List<ChatMessage> history,
-            CompletableFuture<Void> completionFuture,
-            com.thoughtcoding.core.CancelToken token) {
-
-        dev.langchain4j.model.chat.request.ChatRequest.Builder reqBuilder =
-                dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages);
-        if (specs != null && !specs.isEmpty()) {
-            reqBuilder.toolSpecifications(specs);
-        }
-        dev.langchain4j.model.chat.request.ChatRequest request = reqBuilder.build();
-
-        guardedStream(request, new RetryingStreamHandler(request, history, completionFuture, token), token, completionFuture);
-    }
-
-    /**
-     * 带限流/瞬时错误自动重试的流式 handler。
-     *
-     * <p>重试语义：onError 时若是可重试错误且未被取消/停止，经 {@code retryScheduler} 退避后
-     * <b>重发同一请求</b>（不占 SDK 回调线程等待）。重试对上层完全透明——
-     * {@code toolCallHandler} 只在 onCompleteResponse 触发，onError 路径不可能已发出工具调用，
-     * 因此重发不会造成 AgentLoop 侧 pendingToolCalls 重复累积。
-     * 失败前已流式上屏的半截文本不回撤（重发内容接在其后），UI 可感知重试发生。
-     *
-     * <p>收敛规则：重试超限、不可重试错误、或重试等待期间被取消/停止，才走失败路径；
-     * 若取消先行（future 已完成），静默返回——不向 history 追加错误消息，保持配对与内容干净。
-     */
-    private final class RetryingStreamHandler implements StreamingChatResponseHandler {
-        private final dev.langchain4j.model.chat.request.ChatRequest request;
-        private final List<ChatMessage> history;
-        private final CompletableFuture<Void> completionFuture;
-        private final com.thoughtcoding.core.CancelToken token;
-        private int attempts = 0;
-
-        RetryingStreamHandler(dev.langchain4j.model.chat.request.ChatRequest request,
-                              List<ChatMessage> history,
-                              CompletableFuture<Void> completionFuture,
-                              com.thoughtcoding.core.CancelToken token) {
-            this.request = request;
-            this.history = history;
-            this.completionFuture = completionFuture;
-            this.token = token;
-        }
-
-        @Override
-        public void onPartialResponse(String part) {
-            if (shouldStop) {
-                return;
-            }
-            if (messageHandler != null) {
-                messageHandler.accept(new ChatMessage("assistant", part));
-            }
-        }
-
-        @Override
-        public void onCompleteResponse(dev.langchain4j.model.chat.response.ChatResponse chatResponse) {
-            try {
-                dev.langchain4j.data.message.AiMessage ai = chatResponse.aiMessage();
-                String text = ai.text();
-                List<dev.langchain4j.agent.tool.ToolExecutionRequest> requests = ai.toolExecutionRequests();
-
-                if (requests != null && !requests.isEmpty()) {
-                    // 携带工具调用的 assistant 消息加入 history（供下一轮重建 AiMessage.toolExecutionRequests）
-                    List<ToolCallRef> refs = new ArrayList<>();
-                    for (dev.langchain4j.agent.tool.ToolExecutionRequest req : requests) {
-                        refs.add(new ToolCallRef(req.id(), req.name(), req.arguments()));
-                    }
-                    history.add(ChatMessage.assistantWithToolCalls(text, refs));
-
-                    // 逐个工具请求发出 ToolCall（带 providerCallId），由 AgentLoop 累积并执行
-                    if (toolCallHandler != null) {
-                        for (dev.langchain4j.agent.tool.ToolExecutionRequest req : requests) {
-                            java.util.Map<String, Object> params = parseArguments(req.arguments());
-                            ToolCall call = new ToolCall(req.name(), params, null, false, 0, false, req.id());
-                            toolCallHandler.accept(call);
-                        }
-                    }
-                } else {
-                    // 纯文本回复
-                    if (text != null && !text.isBlank()) {
-                        history.add(new ChatMessage("assistant", text));
-                    }
-                }
-            } finally {
-                isGenerating = false;
-                shouldStop = false;
-                completionFuture.complete(null);
-            }
-        }
-
-        @Override
-        public void onError(Throwable error) {
-            Long delayMs = nextRetryDelayMs(error, attempts, shouldStop, token);
-            if (delayMs == null || completionFuture.isDone()) {
-                failThrough(error);
-                return;
-            }
-            attempts++;
-            System.err.println("⚠️  API 瞬时错误，" + (delayMs / 1000) + "s 后自动重试（第 "
-                    + attempts + "/" + MAX_STREAM_RETRIES + " 次）: " + error.getMessage());
-            if (messageHandler != null) {
-                // 仅上屏提示，不写 history（history 只在 onComplete/失败路径写入）
-                messageHandler.accept(new ChatMessage("assistant",
-                        "\n⚠️ API 瞬时错误（限流/网络），" + (delayMs / 1000)
-                                + " 秒后自动重试（第 " + attempts + "/" + MAX_STREAM_RETRIES + " 次）...\n\n"));
-            }
-            retryScheduler.schedule(Telemetry.wrap(() -> {
-                if (shouldStop || completionFuture.isDone()
-                        || (token != null && token.isCancelled())) {
-                    // 退避期间被取消/停止：future 已由取消路径完成，静默返回
-                    return;
-                }
-                try {
-                    guardedStream(request, this, token, completionFuture);
-                } catch (Exception e) {
-                    failThrough(e);
-                }
-            }), delayMs, TimeUnit.MILLISECONDS);
-        }
-
-        /** 最终失败路径：UI 上屏错误并 exceptional 完成 future，<b>不写入 history</b>。 */
-        private void failThrough(Throwable error) {
-            // 取消先行的场景（future 已完成）：不再重复报错
-            if (completionFuture.isDone()) {
-                return;
-            }
-            Telemetry.taskStatus("error");
-            Telemetry.currentStatus("error");
-            try {
-                System.err.println("❌ API error: " + error.getMessage());
-                // 只上屏、不进 history：把错误伪装成 assistant 消息会让模型下轮看到
-                // "自己说过道歉"，可能引发道歉循环；本轮没有挂起的工具调用，无需配对补偿，
-                // 用户重新发消息即可继续（限流重试已在上游消耗过，这里是重试耗尽的终态）。
-                if (messageHandler != null) {
-                    messageHandler.accept(new ChatMessage("assistant",
-                            "❌ 请求持续失败（已重试 " + MAX_STREAM_RETRIES + " 次）："
-                                    + error.getMessage() + "\n请稍后重新发送消息继续。"));
-                }
-            } finally {
-                isGenerating = false;
-                shouldStop = false;
-                completionFuture.completeExceptionally(error);
-            }
-        }
-    }
-
-    /** Shared request boundary for initial streaming calls and application retries. */
-    private void guardedStream(dev.langchain4j.model.chat.request.ChatRequest request,
-                                StreamingChatResponseHandler handler,
-                                com.thoughtcoding.core.CancelToken token,
+    private void observedStream(ModelRoute route, dev.langchain4j.model.chat.request.ChatRequest request,
+                                StreamingChatResponseHandler handler, com.thoughtcoding.core.CancelToken token,
                                 CompletableFuture<?> future) {
-        AppConfig.ModelConfig config = appConfig.getModelConfig(appConfig.getDefaultModel());
         try {
-            com.thoughtcoding.observability.ModelTracing.stream(streamingChatModel, request, handler,
-                    config == null ? "unknown" : config.getName(), token, future);
+            com.thoughtcoding.observability.ModelTracing.stream(route.client(), request, handler,
+                    route.name(), token, future);
         } catch (RuntimeException error) {
             handler.onError(error);
         }
@@ -396,10 +219,9 @@ public class LangChainService implements AIService {
     public SubagentTurn chatOnceForSubagent(String systemPrompt, List<ChatMessage> history,
                                             java.util.function.Consumer<String> tokenSink,
                                             com.thoughtcoding.core.CancelToken token) {
-        Telemetry.logicalCall();
-        if (streamingChatModel == null) {
-            return SubagentTurn.failure("(子Agent不可用：模型未初始化)");
-        }
+        ModelRoute route;
+        try { route = resolveModel(null); }
+        catch (RuntimeException e) { return SubagentTurn.failure(e.getMessage()); }
 
         // 组装消息：子Agent系统提示 + 子Agent自己的历史（不走 getContextForAI 压缩，生命周期短）
         List<dev.langchain4j.data.message.ChatMessage> messages = new ArrayList<>();
@@ -410,33 +232,31 @@ public class LangChainService implements AIService {
             messages.addAll(convertToLangChainHistory(history));
         }
 
-        dev.langchain4j.model.chat.request.ChatRequest.Builder reqBuilder =
-                dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages);
-        if (toolRegistry != null) {
-            List<dev.langchain4j.agent.tool.ToolSpecification> specs = toolRegistry.getToolSpecifications();
-            if (specs != null && !specs.isEmpty()) {
-                // 过滤掉 subAgent 自身：子Agent看不到它，就无从递归派生（防递归的唯一手段）
-                List<dev.langchain4j.agent.tool.ToolSpecification> filtered = new ArrayList<>();
-                for (dev.langchain4j.agent.tool.ToolSpecification s : specs) {
-                    if (!"subAgent".equals(s.name())) {
-                        filtered.add(s);
-                    }
-                }
-                if (!filtered.isEmpty()) {
-                    reqBuilder.toolSpecifications(filtered);
-                }
-            }
-        }
-        dev.langchain4j.model.chat.request.ChatRequest request = reqBuilder.build();
+        var specs = currentToolSpecifications().stream().filter(s -> !"subAgent".equals(s.name())).toList();
+        return request(route, messages, specs, tokenSink, token, false);
+    }
 
+    private SubagentTurn request(ModelRoute route, List<dev.langchain4j.data.message.ChatMessage> messages,
+                                  List<dev.langchain4j.agent.tool.ToolSpecification> specs,
+                                  Consumer<String> tokenSink, com.thoughtcoding.core.CancelToken token,
+                                  boolean main) {
+        Telemetry.logicalCall();
+        var builder = dev.langchain4j.model.chat.request.ChatRequest.builder().messages(messages);
+        if (!specs.isEmpty()) builder.toolSpecifications(specs);
+        var request = builder.build();
         final CompletableFuture<SubagentTurn> future = new CompletableFuture<>();
+        if (main) {
+            activeMain = future;
+            isGenerating = true;
+            shouldStop = false;
+        }
         // 取消传播：token 触发时取消等待；流式回调幂等补完（complete 已取消的 future 是 no-op）
         if (token != null) {
             token.onCancel(() -> future.cancel(false));
         }
         // 限流/瞬时错误重试：并行子代理更容易触发 TPM 限流，退避重发同一请求（对调用方透明）
         final int[] subAttempts = {0};
-        guardedStream(request, new StreamingChatResponseHandler() {
+        observedStream(route, request, new StreamingChatResponseHandler() {
             @Override
             public void onPartialResponse(String partial) {
                 if (token != null && token.isCancelled()) {
@@ -453,6 +273,10 @@ public class LangChainService implements AIService {
 
             @Override
             public void onCompleteResponse(dev.langchain4j.model.chat.response.ChatResponse chatResponse) {
+                if (chatResponse == null || chatResponse.aiMessage() == null) {
+                    future.completeExceptionally(new IllegalStateException("模型返回空响应"));
+                    return;
+                }
                 dev.langchain4j.data.message.AiMessage ai = chatResponse.aiMessage();
                 String text = ai.text();
                 List<ToolCallRef> refs = new ArrayList<>();
@@ -467,17 +291,17 @@ public class LangChainService implements AIService {
 
             @Override
             public void onError(Throwable error) {
-                Long delayMs = nextRetryDelayMs(error, subAttempts[0], false, token);
+                Long delayMs = nextRetryDelayMs(error, subAttempts[0], main && shouldStop, token);
                 if (delayMs == null || future.isDone()) {
                     future.completeExceptionally(error);
                     return;
                 }
                 subAttempts[0]++;
-                System.err.println("⚠️  子Agent请求瞬时错误，" + (delayMs / 1000) + "s 后自动重试（第 "
+                System.err.println("⚠️  模型请求瞬时错误，" + (delayMs / 1000) + "s 后自动重试（第 "
                         + subAttempts[0] + "/" + MAX_STREAM_RETRIES + " 次）: " + error.getMessage());
                 if (tokenSink != null) {
                     try {
-                        tokenSink.accept("\n[子Agent请求被限流/网络抖动，" + (delayMs / 1000)
+                        tokenSink.accept("\n[模型请求被限流/网络抖动，" + (delayMs / 1000)
                                 + " 秒后自动重试...]\n");
                     } catch (Exception ignored) {
                     }
@@ -486,7 +310,7 @@ public class LangChainService implements AIService {
                     if (future.isDone() || (token != null && token.isCancelled())) {
                         return; // 退避期间已取消/完成
                     }
-                    guardedStream(request, this, token, future);
+                    observedStream(route, request, this, token, future);
                 }), delayMs, TimeUnit.MILLISECONDS);
             }
         }, token, future);
@@ -497,21 +321,27 @@ public class LangChainService implements AIService {
         } catch (java.util.concurrent.TimeoutException e) {
             future.cancel(true);
             Telemetry.currentStatus("timeout");
-            return SubagentTurn.failure("(子Agent调用超时)");
+            return SubagentTurn.failure("(模型调用超时)");
         } catch (java.util.concurrent.CancellationException e) {
-            return SubagentTurn.failure("(子Agent调用已被用户取消)");
+            return SubagentTurn.failure("(模型调用已被用户取消)");
         } catch (Exception e) {
             future.cancel(true);
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             Throwable cause = e.getCause() != null ? e.getCause() : e;
             Telemetry.currentStatus("error");
-            return SubagentTurn.failure("(子Agent调用失败: " + cause.getMessage() + ")");
+            return SubagentTurn.failure("(模型调用失败: " + cause.getMessage() + ")");
+        } finally {
+            if (main) {
+                activeMain = null;
+                isGenerating = false;
+                shouldStop = false;
+            }
         }
     }
 
     private List<dev.langchain4j.data.message.ChatMessage> prepareMessages(
             String input, List<ChatMessage> history, String recalledMemories,
-            List<dev.langchain4j.agent.tool.ToolSpecification> specs) {
+            List<dev.langchain4j.agent.tool.ToolSpecification> specs, ModelRoute route) {
         List<dev.langchain4j.data.message.ChatMessage> messages = new ArrayList<>();
         String systemText = null;
 
@@ -524,7 +354,7 @@ public class LangChainService implements AIService {
         }
 
         String recallReminder = ContextManager.buildRecallReminder(recalledMemories);
-        int reservedTokens = estimateFixedRequestTokens(systemText, recallReminder, specs);
+        int reservedTokens = estimateFixedRequestTokens(systemText, recallReminder, specs, route.outputTokens());
 
         List<ChatMessage> managedHistory = history;
         if (contextManager != null && history != null && !history.isEmpty()) {
@@ -558,6 +388,13 @@ public class LangChainService implements AIService {
     /** 固定请求开销：system、召回、工具 schema，以及模型最大输出预留。 */
     int estimateFixedRequestTokens(String systemText, String recallReminder,
             List<dev.langchain4j.agent.tool.ToolSpecification> specs) {
+        var config = appConfig.getModelConfig(appConfig.getDefaultModel());
+        return estimateFixedRequestTokens(systemText, recallReminder, specs,
+                config == null || config.getMaxTokens() == null ? 0 : config.getMaxTokens());
+    }
+
+    private int estimateFixedRequestTokens(String systemText, String recallReminder,
+            List<dev.langchain4j.agent.tool.ToolSpecification> specs, int outputTokens) {
         int tokens = ContextManager.estimateTokens(systemText)
                 + ContextManager.estimateTokens(recallReminder);
         if (specs != null) {
@@ -567,10 +404,7 @@ public class LangChainService implements AIService {
                         + ContextManager.estimateTokens(String.valueOf(spec.parameters()));
             }
         }
-        AppConfig.ModelConfig modelConfig = appConfig.getModelConfig(appConfig.getDefaultModel());
-        if (modelConfig != null && modelConfig.getMaxTokens() != null) {
-            tokens += Math.max(0, modelConfig.getMaxTokens());
-        }
+        tokens += Math.max(0, outputTokens);
         return tokens;
     }
 
@@ -627,12 +461,12 @@ public class LangChainService implements AIService {
 
     @Override
     public boolean validateModel(String modelName) {
-        return appConfig.getModels().containsKey(modelName);
+        return appConfig.getModelConfig(modelName) != null;
     }
 
     @Override
     public List<String> getAvailableModels() {
-        return new ArrayList<>(appConfig.getModels().keySet());
+        return appConfig.getModels() == null ? List.of() : new ArrayList<>(appConfig.getModels().keySet());
     }
 
     @Override
@@ -644,6 +478,8 @@ public class LangChainService implements AIService {
     public void stopCurrentGeneration() {
         if (isGenerating) {
             shouldStop = true;
+            var target = activeMain;
+            if (target != null) target.cancel(false);
             System.out.println("⏸️  正在停止生成...");
         }
     }

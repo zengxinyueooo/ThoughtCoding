@@ -183,6 +183,8 @@ public class AgentLoop {
         }
     }
 
+    public boolean hasExecutionFailed() { return executionFailed; }
+
     public String getActiveTaskId() { return activeTaskId; }
 
     private void processTask(String input, CancelToken token, String requestedTaskId, boolean resume, boolean newTask) {
@@ -394,6 +396,7 @@ public class AgentLoop {
                     if (task != null) task.boundary(Phase.BEFORE_MODEL, history, totalIterations,
                             stopContinuations, completionNudgePending);
                     // 一轮模型响应（无新用户输入；用户消息与历史已在 history 中）
+                    int beforeRequest = history.size();
                     ChatMessage completionNudge = null;
                     ChatMessage taskSummary = task == null ? null : new ChatMessage("user", task.modelSummary());
                     if (taskSummary != null) history.add(taskSummary);
@@ -418,6 +421,11 @@ public class AgentLoop {
                     // 流式结束：残余半行上屏，再空一行，避免与后续工具确认/结果挤在一起
                     context.getUi().flushAssistantStream();
                     context.getUi().printAbove("");
+                    // Only a completed response advances the journal. Cancellation can also end the wait.
+                    if (pendingToolCalls.isEmpty() && history.size() == beforeRequest) {
+                        if (token.isCancelled()) return stopped(token);
+                        throw new IllegalStateException("模型未返回完整答复");
+                    }
                     if (task != null) {
                         if (!pendingToolCalls.isEmpty()) task.prepare(pendingToolCalls, history);
                         else task.boundary(Phase.AFTER_MODEL, history, totalIterations, stopContinuations, completionNudgePending);

@@ -191,7 +191,23 @@
 
 
   <build>
+    <!-- Runtime settings belong outside both the thin and assembled JAR. -->
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+        <excludes><exclude>**/config.yaml</exclude></excludes>
+      </resource>
+    </resources>
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <version>3.3.0</version>
+        <configuration>
+          <!-- Also protect incremental builds with an old target/classes. -->
+          <excludes><exclude>**/config.yaml</exclude></excludes>
+        </configuration>
+      </plugin>
       <!-- 编译插件 -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
