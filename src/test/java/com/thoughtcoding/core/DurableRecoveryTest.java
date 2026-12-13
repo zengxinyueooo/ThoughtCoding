@@ -72,7 +72,7 @@ class DurableRecoveryTest {
         try (var run = tasks.open(parent, "session", false)) {
             child = tasks.createChild(run, "inv", "objective", "child", false, false);
         }
-        when(ai.chatOnceForSubagent(anyString(), anyList(), any(), any()))
+        when(ai.nextTurn(any(), any(), any()))
                 .thenReturn(SubagentTurn.failure("model unavailable"))
                 .thenReturn(new SubagentTurn("recovered", List.of()));
         new DurableSubAgentRunner(context).run(child, "session", new CancelToken());
@@ -125,12 +125,11 @@ class DurableRecoveryTest {
         AtomicInteger calls = readTool();
         String id = tasks.create("session", null, "objective", List.of());
         interruptedBatch(id);
-        when(ai.streamingChat(isNull(), anyList(), anyString(), any(), nullable(String.class))).thenAnswer(invocation -> {
-            List<ChatMessage> history = invocation.getArgument(1);
+        when(ai.nextTurn(any(), any(), any())).thenAnswer(invocation -> {
+            List<ChatMessage> history = invocation.<AIService.TurnRequest>getArgument(0).history();
             assertEquals(1, history.stream().filter(m -> m.isToolMessage() && "a".equals(m.getToolCallId())).count());
             assertEquals(1, history.stream().filter(m -> m.isToolMessage() && "b".equals(m.getToolCallId())).count());
-            history.add(new ChatMessage("assistant", "finished"));
-            return history;
+            return new SubagentTurn("finished", List.of());
         });
         AgentLoop loop = new AgentLoop(context, "session", "test-model");
         loop.resumeTask(id, new CancelToken());
@@ -147,8 +146,8 @@ class DurableRecoveryTest {
             child = tasks.createChild(run, "invocation", "objective", "child", true, false);
         }
         interruptedBatch(child);
-        when(ai.chatOnceForSubagent(anyString(), anyList(), any(), any())).thenAnswer(invocation -> {
-            List<ChatMessage> history = invocation.getArgument(1);
+        when(ai.nextTurn(any(), any(), any())).thenAnswer(invocation -> {
+            List<ChatMessage> history = invocation.<AIService.TurnRequest>getArgument(0).history();
             assertEquals(2, history.stream().filter(ChatMessage::isToolMessage).count());
             assertTrue(history.stream().noneMatch(m -> "parent".equals(m.getContent())));
             return new SubagentTurn("child result", List.of());
@@ -196,9 +195,8 @@ class DurableRecoveryTest {
     }
 
     @Test void failedModelDoesNotPersistPartialResponseOrDuplicatePromptOnResume() {
-        when(ai.streamingChat(isNull(), anyList(), anyString(), any(), nullable(String.class))).thenAnswer(invocation -> {
-            List<ChatMessage> history = invocation.getArgument(1);
-            history.add(new ChatMessage("assistant", "partial"));
+        when(ai.nextTurn(any(), any(), any())).thenAnswer(invocation -> {
+            invocation.<java.util.function.Consumer<String>>getArgument(1).accept("partial");
             throw new IllegalStateException("network failure");
         });
         AgentLoop loop = new AgentLoop(context, "session", "model");
@@ -206,11 +204,7 @@ class DurableRecoveryTest {
         String id = loop.getActiveTaskId();
         assertEquals(TaskStatus.FAILED, tasks.store().load(id).task().status());
         assertTrue(loop.getHistory().stream().noneMatch(m -> "partial".equals(m.getContent())));
-        doAnswer(invocation -> {
-            List<ChatMessage> history = invocation.getArgument(1);
-            history.add(new ChatMessage("assistant", "done"));
-            return history;
-        }).when(ai).streamingChat(isNull(), anyList(), anyString(), any(), nullable(String.class));
+        doReturn(new SubagentTurn("done", List.of())).when(ai).nextTurn(any(), any(), any());
         loop.resumeTask(id, new CancelToken());
         assertEquals(1, loop.getHistory().stream().filter(m -> "objective".equals(m.getContent())).count());
         assertEquals(TaskStatus.WAITING_INPUT, tasks.store().load(id).task().status());

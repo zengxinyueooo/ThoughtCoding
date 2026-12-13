@@ -82,6 +82,47 @@ public class ArchitectureProbeTest {
         }
     }
 
+    static List<ChatMessage> batch(int count, int size) {
+        var messages = new ArrayList<ChatMessage>();
+        var refs = new ArrayList<ToolCallRef>();
+        for (int i=0; i<count; i++) refs.add(new ToolCallRef("call"+i, "read", "{}"));
+        messages.add(new ChatMessage("user", "objective"));
+        messages.add(ChatMessage.assistantWithToolCalls("", refs));
+        for (var ref: refs) messages.add(ChatMessage.toolResult(ref.getId(), "read", "X".repeat(size)));
+        return messages;
+    }
+
+    @Test void oversizedBatchWithTaskSummary() {
+        var cfg = new AppConfig();
+        var ai = new AppConfig.AIConfig();
+        ai.setMaxContextTokens(120000); // Keep L4 out of this L3 test.
+        ai.setMaxToolResultBytes(200000);
+        ai.setPerResultPersistBytes(30000);
+        cfg.setAi(ai);
+        var cm = new ContextManager(cfg, null, null);
+        var messages = batch(2, 110000);
+        int plain = persisted(cm.getContextForAI(messages));
+        messages.add(new ChatMessage("user", "<task-state>objective</task-state>"));
+        int summary = persisted(cm.getContextForAI(messages));
+        System.out.printf("PROBE persisted plain=%d withTaskSummary=%d%n", plain, summary);
+        assertEquals(1, plain);
+        assertEquals(plain, summary);
+    }
+    static int persisted(List<ChatMessage> messages) {
+        return (int) messages.stream().filter(ChatMessage::isToolMessage)
+                .filter(m -> m.getContent().startsWith("<persisted-output ")).count();
+    }
+
+    @Test void fourUnreadResults() {
+        var cm = new ContextManager(new AppConfig(), null, null);
+        var messages = batch(4, 500);
+        messages.add(new ChatMessage("user", "<task-state>objective</task-state>"));
+        long full = cm.getContextForAI(messages).stream().filter(ChatMessage::isToolMessage)
+            .filter(m -> m.getContent().length()==500).count();
+        System.out.println("PROBE unread intact=" + full + "/4");
+        assertEquals(4, full);
+    }
+
     @Test void mcpUnexpectedReply() throws Exception {
         var client = new MCPClient("synthetic");
         String line = "{\"jsonrpc\":\"2.0\",\"id\":\"previous-call\",\"result\":{\"content\":\"OLD\"}}\n";

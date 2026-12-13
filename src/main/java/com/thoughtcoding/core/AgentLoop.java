@@ -72,8 +72,6 @@ public class AgentLoop {
     private final HookRegistry hookRegistry;               // 基于注册表的 Hook 系统
     private final DuplicateToolCallGuard duplicateCallGuard;  // 死循环兜底：拦截同入参重复工具调用
 
-    // 缓存本轮模型请求的工具调用（原生路径一轮可能有多个）
-    private final List<ToolCall> pendingToolCalls = new ArrayList<>();
     private volatile String activeTaskId;
     private boolean executionFailed;
 
@@ -110,9 +108,6 @@ public class AgentLoop {
         this.toolPipeline = new ToolExecutionPipeline(
                 context, this.hookRegistry, context.getToolRegistry());
 
-        // 设置消息和工具调用处理器
-        context.getAiService().setMessageHandler(this::handleMessage);
-        context.getAiService().setToolCallHandler(this::handleToolCall);
     }
 
     public void loadHistory(List<ChatMessage> previousHistory) {
@@ -127,7 +122,6 @@ public class AgentLoop {
         history.clear();
         loadHistory(previousHistory);
         activeTaskId = null;
-        pendingToolCalls.clear();
         duplicateCallGuard.reset();
     }
 
@@ -244,7 +238,6 @@ public class AgentLoop {
                 } else if (resume) {
                     throw new IllegalStateException("任务持久化服务未启用");
                 }
-                pendingToolCalls.clear();
                 duplicateCallGuard.reset();   // 每轮用户对话重置重复调用记忆，跨轮的相同首调不误拦
 
                 // ── Hook: UserPromptSubmit（进入 LLM 前）—— BLOCK 则跳过本轮 ──
@@ -343,17 +336,6 @@ public class AgentLoop {
         }
     }
 
-    private void handleMessage(ChatMessage message) {
-        // 流式输出的实时显示
-        context.getUi().displayAIMessage(message);
-        // 不在这里写历史：LangChainService 在流式完成后写入完整的 assistant 消息
-    }
-
-    private void handleToolCall(ToolCall toolCall) {
-        // 缓存工具调用（原生路径一轮可累积多个），等模型响应完成后统一执行
-        this.pendingToolCalls.add(toolCall);
-    }
-
     /**
      * 原生 function calling 的多轮 agentic 循环。
      *
@@ -383,7 +365,7 @@ public class AgentLoop {
         boolean resumeResponse = task != null && resume && task.checkpoint().phase() == Phase.AFTER_MODEL;
 
         while (true) {
-            pendingToolCalls.clear();
+            List<ToolCall> pendingToolCalls = new ArrayList<>();
             if (token.isCancelled()) return stopped(token);
             if (resumeBatch) {
                 var cp = task.checkpoint();
@@ -396,36 +378,27 @@ public class AgentLoop {
                     if (task != null) task.boundary(Phase.BEFORE_MODEL, history, totalIterations,
                             stopContinuations, completionNudgePending);
                     // 一轮模型响应（无新用户输入；用户消息与历史已在 history 中）
-                    int beforeRequest = history.size();
-                    ChatMessage completionNudge = null;
-                    ChatMessage taskSummary = task == null ? null : new ChatMessage("user", task.modelSummary());
-                    if (taskSummary != null) history.add(taskSummary);
+                    List<String> reminders = new ArrayList<>();
+                    if (task != null) reminders.add(task.modelSummary());
                     if (completionNudgePending) {
-                        completionNudge = new ChatMessage("user",
-                                "<system-reminder>验证命令已成功完成。请根据用户要求和现有证据判断任务是否已完成；"
-                                        + "若已完成，请直接给出最终总结并停止调用工具。只有存在明确未解决要求时才继续。"
-                                        + "测试通过本身不等于需求必然完成。</system-reminder>");
-                        history.add(completionNudge);
-                        completionNudgePending = false;
+                        reminders.add("<system-reminder>验证命令已成功完成。请根据用户要求和现有证据判断任务是否已完成；"
+                                + "若已完成，请直接给出最终总结并停止调用工具。只有存在明确未解决要求时才继续。"
+                                + "测试通过本身不等于需求必然完成。</system-reminder>");
                     }
-                    try {
-                        context.getAiService().streamingChat(null, history,
-                                task == null ? modelName : task.checkpoint().metadata().getOrDefault("modelName", modelName),
-                                token, recalledMemories);
-                    } finally {
-                        if (taskSummary != null) history.remove(taskSummary);
-                        if (completionNudge != null) {
-                            history.remove(completionNudge); // 一次性提示，不污染持久会话
-                        }
-                    }
-                    // 流式结束：残余半行上屏，再空一行，避免与后续工具确认/结果挤在一起
+                    String selected = task == null ? modelName :
+                            task.checkpoint().metadata().getOrDefault("modelName", modelName);
+                    var request = new com.thoughtcoding.service.AIService.TurnRequest(
+                            selected, false, null, history, reminders, recalledMemories);
+                    var response = context.getAiService().nextTurn(request, part ->
+                            context.getUi().displayAIMessage(new ChatMessage("assistant", part)), token);
                     context.getUi().flushAssistantStream();
                     context.getUi().printAbove("");
-                    // Only a completed response advances the journal. Cancellation can also end the wait.
-                    if (pendingToolCalls.isEmpty() && history.size() == beforeRequest) {
+                    if (response.isFailed()) {
                         if (token.isCancelled()) return stopped(token);
-                        throw new IllegalStateException("模型未返回完整答复");
+                        throw new IllegalStateException(response.getText());
                     }
+                    pendingToolCalls.addAll(response.appendTo(history));
+                    completionNudgePending = false;
                     if (task != null) {
                         if (!pendingToolCalls.isEmpty()) task.prepare(pendingToolCalls, history);
                         else task.boundary(Phase.AFTER_MODEL, history, totalIterations, stopContinuations, completionNudgePending);

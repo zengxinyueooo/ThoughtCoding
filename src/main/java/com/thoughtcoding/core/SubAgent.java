@@ -2,22 +2,17 @@ package com.thoughtcoding.core;
 
 import com.thoughtcoding.observability.Telemetry;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.thoughtcoding.hook.DuplicateToolCallGuard;
 import com.thoughtcoding.hook.HookRegistry;
 import com.thoughtcoding.hook.HookType;
 import com.thoughtcoding.model.ChatMessage;
 import com.thoughtcoding.model.SubagentTurn;
 import com.thoughtcoding.model.ToolCall;
-import com.thoughtcoding.model.ToolCallRef;
-import com.thoughtcoding.model.ToolResult;
 import com.thoughtcoding.security.PermissionHook;
 import com.thoughtcoding.ui.ThoughtCodingUI;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * SubAgent循环 —— 在【全新、隔离】的对话历史里跑一个独立的 agentic 循环。
@@ -27,12 +22,10 @@ import java.util.Map;
  *   <li>自带独立 history（不碰主对话），只回传最终结论，中间过程丢弃；</li>
  *   <li>看不到 {@code subAgent} 工具（已从其可见的工具规格中过滤），因此不可能递归；</li>
  *   <li>内部工具调用照样走 PRE_TOOL_USE 权限管道（写/执行类仍需确认）；</li>
- *   <li>调用 {@link com.thoughtcoding.service.AIService#chatOnceForSubagent} —— 隔离的模型往返，
+ *   <li>调用 {@link com.thoughtcoding.service.AIService#nextTurn} —— 隔离的模型往返，
  *       不抢占主循环共享的流式回调/生成状态。</li>
  * </ul>
  *
- * <p>由 {@code SubAgentTool} 在被 dispatch 时同步创建并运行；此时主循环已阻塞在 dispatch 中，
- * 复用同一个底层模型是顺序、无并发的，安全。
  */
 public class SubAgent {
 
@@ -66,7 +59,6 @@ public class SubAgent {
     private String execute(String prompt, String label, CancelToken token,
                            com.thoughtcoding.task.TaskService.Run task, boolean resume) {
         ThoughtCodingUI ui = context.getUi();
-        ObjectMapper mapper = new ObjectMapper();
         List<ChatMessage> history = new ArrayList<>();
         if (resume) task.checkpoint().messages().forEach(m -> history.add(m.toChatMessage()));
         else history.add(new ChatMessage("user", prompt));
@@ -94,29 +86,26 @@ public class SubAgent {
             } else {
                 if (task != null) task.boundary(com.thoughtcoding.task.ExecutionCheckpoint.Phase.BEFORE_MODEL,
                         history, total, 0, false);
-                // Task state is request-local and is counted by the existing context budget pipeline.
-                List<ChatMessage> request = new ArrayList<>(history);
-                if (task != null) request.add(new ChatMessage("user", task.modelSummary()));
+                var request = new com.thoughtcoding.service.AIService.TurnRequest(
+                        task == null ? null : task.checkpoint().metadata().get("modelName"),
+                        true, systemPrompt, history, task == null ? List.of() : List.of(task.modelSummary()), null);
                 StringBuilder lineBuffer = new StringBuilder();
-                SubagentTurn turn = context.getAiService().chatOnceForSubagent(systemPrompt, request,
+                SubagentTurn turn = context.getAiService().nextTurn(request,
                         text -> { lineBuffer.append(text); emitCompletedLines(ui, lineBuffer); }, token);
                 if (!lineBuffer.isEmpty()) printLine(ui, lineBuffer.toString());
-                if (token != null && token.isCancelled()) return stop(task, token);
                 if (turn.isFailed()) {
+                    if (token != null && token.isCancelled()) return stop(task, token);
                     if (task != null) task.status(com.thoughtcoding.task.TaskStatus.FAILED, turn.getText());
                     return turn.getText();
                 }
-                if (!turn.hasToolCalls()) {
-                    history.add(new ChatMessage("assistant", turn.getText()));
+                calls = turn.appendTo(history);
+                if (calls.isEmpty()) {
                     if (task != null) {
                         task.boundary(com.thoughtcoding.task.ExecutionCheckpoint.Phase.FINISHED, history, total, 0, false);
                         task.status(com.thoughtcoding.task.TaskStatus.WAITING_INPUT, "RESPONSE_COMPLETE");
                     }
                     return turn.getText();
                 }
-                history.add(ChatMessage.assistantWithToolCalls(turn.getText(), turn.getToolCalls()));
-                calls = turn.getToolCalls().stream().map(ref -> new ToolCall(ref.getName(),
-                        parseArgs(mapper, ref.getArguments()), null, false, 0, false, ref.getId())).toList();
                 if (task != null) task.prepare(calls, history);
             }
             for (ToolCall call : calls) {
@@ -172,34 +161,4 @@ public class SubAgent {
         }
     }
 
-    /** 解析工具参数 JSON 为 Map；失败则退化为 {"input": 原始串}（与主服务一致的兜底）。 */
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> parseArgs(ObjectMapper mapper, String argumentsJson) {
-        if (argumentsJson == null || argumentsJson.isBlank()) {
-            return new HashMap<>();
-        }
-        try {
-            return mapper.readValue(argumentsJson, Map.class);
-        } catch (Exception e) {
-            Map<String, Object> fallback = new HashMap<>();
-            fallback.put("input", argumentsJson);
-            return fallback;
-        }
-    }
-
-    /** 从参数里挑一个有代表性的值做单行摘要（command/path/pattern 等），仅用于展示。 */
-    private String argSummary(Map<String, Object> params) {
-        if (params == null || params.isEmpty()) return "";
-        for (String key : new String[]{"command", "path", "file_path", "pattern"}) {
-            Object v = params.get(key);
-            if (v != null) return " (" + oneLine(v.toString(), 60) + ")";
-        }
-        return "";
-    }
-
-    private String oneLine(String s, int max) {
-        if (s == null) return "";
-        String t = s.replaceAll("\\s+", " ").trim();
-        return t.length() <= max ? t : t.substring(0, max) + "…";
-    }
 }

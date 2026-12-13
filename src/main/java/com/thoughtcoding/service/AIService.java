@@ -11,6 +11,19 @@ import java.util.function.Consumer;
  * AI 服务接口，定义了与 AI 模型交互的方法
  */
 public interface AIService {
+    /** Persistent messages and request-only reminders have different lifetimes. */
+    record TurnRequest(String model, boolean child, String system, List<ChatMessage> history,
+                       List<String> reminders, String recalledMemories) {
+        public TurnRequest {
+            history = history == null ? List.of() : List.copyOf(history);
+            reminders = List.copyOf(reminders);
+        }
+    }
+
+    /** No writes to the supplied history. The caller commits only the completed response. */
+    SubagentTurn nextTurn(TurnRequest request, Consumer<String> tokens, com.thoughtcoding.core.CancelToken token);
+
+
     List<ChatMessage> chat(String input, List<ChatMessage> history, String modelName);
     List<ChatMessage> streamingChat(String input, List<ChatMessage> history, String modelName);
     void setMessageHandler(Consumer<ChatMessage> handler);
@@ -63,7 +76,7 @@ public interface AIService {
 
     /**
      * 带取消令牌的流式对话：token 触发时提前结束等待（底层 HTTP 流由 SDK 自然收尾），
-     * 已生成的部分文本仍会进 history。token 为 null 等价于不可取消。
+     * 未完成的流式片段只显示，不写入 history。token 为 null 等价于不可取消。
      */
     default List<ChatMessage> streamingChat(String input, List<ChatMessage> history,
                                             String modelName,

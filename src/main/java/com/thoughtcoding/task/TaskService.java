@@ -44,6 +44,7 @@ public final class TaskService {
                     TaskStatus.PENDING, "QUEUED", List.of(), null, 1, now, now);
             Map<String, String> metadata = Map.of("parentInvocationId", invocationId, "label", label,
                     "background", Boolean.toString(background), "isolated", Boolean.toString(isolated),
+                    "modelName", parent.checkpoint().metadata().getOrDefault("modelName", ""),
                     "planMode", parent.checkpoint().metadata().getOrDefault("planMode", "false"));
             store.commit(new ExecutionCheckpoint(1, state, Sandbox.workspaceRoot().toString(), Map.of(),
                     Phase.BEFORE_MODEL, 0, 0, false, messages(List.of(new ChatMessage("user", objective))),

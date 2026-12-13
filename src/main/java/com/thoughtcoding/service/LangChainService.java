@@ -113,24 +113,14 @@ public class LangChainService implements AIService {
         if (messageHandler == null) {
             throw new IllegalStateException("Message handler not set");
         }
-        ModelRoute route = resolveModel(modelName);
-        var specs = currentToolSpecifications();
-        var messages = prepareMessages(input, history, recalledMemories, specs, route);
-        SubagentTurn turn = request(route, messages, specs, part ->
-                messageHandler.accept(new ChatMessage("assistant", part)), token, true);
+        var turn = nextTurn(new TurnRequest(modelName, false, null, history, List.of(), recalledMemories),
+                part -> messageHandler.accept(new ChatMessage("assistant", part)), token);
         if (turn.isFailed()) {
             if (token != null && token.isCancelled()) return history;
             throw new IllegalStateException(turn.getText());
         }
-        // Apply the winning response on the caller thread. Late callbacks never mutate history.
-        if (turn.hasToolCalls()) {
-            history.add(ChatMessage.assistantWithToolCalls(turn.getText(), turn.getToolCalls()));
-            for (ToolCallRef ref : turn.getToolCalls()) {
-                if (toolCallHandler != null) toolCallHandler.accept(new ToolCall(ref.getName(),
-                        parseArguments(ref.getArguments()), null, false, 0, false, ref.getId()));
-            }
-        } else if (!turn.getText().isBlank()) {
-            history.add(new ChatMessage("assistant", turn.getText()));
+        for (var call : turn.appendTo(history)) {
+            if (toolCallHandler != null) toolCallHandler.accept(call);
         }
         return history;
     }
@@ -145,25 +135,6 @@ public class LangChainService implements AIService {
             handler.onError(error);
         }
     }
-
-    /** 把工具调用参数 JSON 解析为 Map；失败则退化为 {"input": 原始串}。 */
-    private java.util.Map<String, Object> parseArguments(String argumentsJson) {
-        java.util.HashMap<String, Object> params = new java.util.HashMap<>();
-        if (argumentsJson == null || argumentsJson.isBlank()) {
-            return params;
-        }
-        try {
-            return new com.fasterxml.jackson.databind.ObjectMapper()
-                    .readValue(argumentsJson, java.util.Map.class);
-        } catch (Exception e) {
-            params.put("input", argumentsJson);
-            return params;
-        }
-    }
-
-    // ────────────────────────────────────────────────────────────────────────
-    // 限流/瞬时错误重试（纯函数部分，包可见供单测直接验证判定矩阵）
-    // ────────────────────────────────────────────────────────────────────────
 
     /**
      * 判定异常是否值得自动重试：限流、超时、连接与网关类<b>瞬时</b>错误。
@@ -219,21 +190,20 @@ public class LangChainService implements AIService {
     public SubagentTurn chatOnceForSubagent(String systemPrompt, List<ChatMessage> history,
                                             java.util.function.Consumer<String> tokenSink,
                                             com.thoughtcoding.core.CancelToken token) {
-        ModelRoute route;
-        try { route = resolveModel(null); }
-        catch (RuntimeException e) { return SubagentTurn.failure(e.getMessage()); }
-
-        // 组装消息：子Agent系统提示 + 子Agent自己的历史（不走 getContextForAI 压缩，生命周期短）
-        List<dev.langchain4j.data.message.ChatMessage> messages = new ArrayList<>();
-        if (systemPrompt != null && !systemPrompt.isBlank()) {
-            messages.add(dev.langchain4j.data.message.SystemMessage.from(systemPrompt));
+        try {
+            return nextTurn(new TurnRequest(null, true, systemPrompt, history, List.of(), null), tokenSink, token);
+        } catch (RuntimeException e) {
+            return SubagentTurn.failure(e.getMessage());
         }
-        if (history != null && !history.isEmpty()) {
-            messages.addAll(convertToLangChainHistory(history));
-        }
+    }
 
-        var specs = currentToolSpecifications().stream().filter(s -> !"subAgent".equals(s.name())).toList();
-        return request(route, messages, specs, tokenSink, token, false);
+    @Override
+    public SubagentTurn nextTurn(TurnRequest input, Consumer<String> tokens, com.thoughtcoding.core.CancelToken token) {
+        var route = resolveModel(input.model());
+        var specs = currentToolSpecifications().stream()
+                .filter(s -> !input.child() || !"subAgent".equals(s.name())).toList();
+        var messages = prepareMessages(input, specs, route);
+        return request(route, messages, specs, tokens, token, !input.child());
     }
 
     private SubagentTurn request(ModelRoute route, List<dev.langchain4j.data.message.ChatMessage> messages,
@@ -286,7 +256,11 @@ public class LangChainService implements AIService {
                         refs.add(new ToolCallRef(req.id(), req.name(), req.arguments()));
                     }
                 }
-                future.complete(new SubagentTurn(text, refs));
+                if (refs.isEmpty() && (text == null || text.isBlank())) {
+                    future.completeExceptionally(new IllegalStateException("模型未返回完整答复"));
+                } else {
+                    future.complete(new SubagentTurn(text, refs));
+                }
             }
 
             @Override
@@ -340,21 +314,20 @@ public class LangChainService implements AIService {
     }
 
     private List<dev.langchain4j.data.message.ChatMessage> prepareMessages(
-            String input, List<ChatMessage> history, String recalledMemories,
-            List<dev.langchain4j.agent.tool.ToolSpecification> specs, ModelRoute route) {
+            TurnRequest request, List<dev.langchain4j.agent.tool.ToolSpecification> specs, ModelRoute route) {
         List<dev.langchain4j.data.message.ChatMessage> messages = new ArrayList<>();
-        String systemText = null;
-
-        if (contextManager != null) {
-            ChatMessage projectContext = contextManager.buildProjectContextMessage();
-            if (projectContext != null) {
-                systemText = projectContext.getContent();
-                messages.add(dev.langchain4j.data.message.SystemMessage.from(systemText));
-            }
+        String systemText = request.system();
+        if (!request.child() && contextManager != null) {
+            ChatMessage project = contextManager.buildProjectContextMessage();
+            if (project != null) systemText = project.getContent();
         }
-
-        String recallReminder = ContextManager.buildRecallReminder(recalledMemories);
+        if (systemText != null && !systemText.isBlank()) {
+            messages.add(dev.langchain4j.data.message.SystemMessage.from(systemText));
+        }
+        var history = request.history();
+        String recallReminder = ContextManager.buildRecallReminder(request.recalledMemories());
         int reservedTokens = estimateFixedRequestTokens(systemText, recallReminder, specs, route.outputTokens());
+        for (String text : request.reminders()) reservedTokens += ContextManager.estimateTokens(text);
 
         List<ChatMessage> managedHistory = history;
         if (contextManager != null && history != null && !history.isEmpty()) {
@@ -365,6 +338,9 @@ public class LangChainService implements AIService {
             messages.addAll(convertToLangChainHistory(managedHistory));
         }
 
+        for (String text : request.reminders()) {
+            messages.add(dev.langchain4j.data.message.UserMessage.from(text));
+        }
         // 本轮召回的相关记忆（每轮易变）：包成 <system-reminder> 注入到消息列表<b>尾部</b>（贴当前轮），
         // 而非塞进 system 前缀——保护「system + 历史」前缀缓存不被每轮召回冲掉（仿 Claude Code 把易变上下文贴当前用户轮）。
         // 尾部是唯一能让整段历史保持可复用前缀的位置；每请求即时注入、不写入持久 history，故不污染后续轮。
@@ -373,7 +349,6 @@ public class LangChainService implements AIService {
             messages.add(dev.langchain4j.data.message.UserMessage.from(recallReminder));
         }
 
-        // 纯从 history 渲染：用户消息已由 AgentLoop 加入 history；input=null 时供 agentic 循环复用
         return messages;
     }
 

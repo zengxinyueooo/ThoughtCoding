@@ -64,7 +64,7 @@ public class ContextManager {
     private static final int MAX_CONSECUTIVE_COMPACT_FAILURES = 3;
     /** 硬截断时保留的尾部消息数（当前轮上下文绝不动）。 */
     private static final int HARD_TRIM_KEEP_TAIL = 20;
-    private int consecutiveCompactFailures = 0; // L4 连续失败计数（摘要成功即清零）
+    private final java.util.concurrent.atomic.AtomicInteger consecutiveCompactFailures = new java.util.concurrent.atomic.AtomicInteger(); // L4 连续失败计数（摘要成功即清零）
 
     private static final Path TRANSCRIPT_DIR = Paths.get("transcripts");
     private static final Path PERSISTED_DIR = TRANSCRIPT_DIR.resolve("persisted");
@@ -338,7 +338,7 @@ public class ContextManager {
     // ────────────────────────────────────────────────────────────────────────
 
     /**
-     * L3：只处理<b>当轮那批工具结果</b>——即历史尾部连续的一段 {@code role=tool} 消息
+     * L3：只处理<b>当轮那批工具结果</b>——即最后一条 assistant 之后的全部 {@code role=tool} 消息
      * <b>双阈值</b>：这批总字节超过 {@link #maxToolResultBytes}（当轮聚合预算）才触发；
      * 触发后按大小从大到小，仅把单块超过 {@link #perResultPersistBytes} 的落盘到 {@link #PERSISTED_DIR}，
      * 直到批总量回落到预算内。正文换 {@code <persisted-output>} 标记 + 预览 + 可 read 重读的磁盘路径。
@@ -349,15 +349,12 @@ public class ContextManager {
      * 不动 role/toolCallId/toolName，保持配对；落盘失败降级保留原内容，绝不因落盘破坏管线。
      */
     private List<ChatMessage> toolResultBudget(List<ChatMessage> work) {
-        // 取历史尾部连续的一段 role=tool 消息（当轮那批工具结果）
+        // Only results the model has not seen. A trailing reminder must not hide them.
         List<ChatMessage> batch = new ArrayList<>();
         for (int i = work.size() - 1; i >= 0; i--) {
-            ChatMessage m = work.get(i);
-            if (m != null && m.isToolMessage()) {
-                batch.add(m);
-            } else {
-                break; // 遇到非 tool 消息即批边界
-            }
+            ChatMessage message = work.get(i);
+            if (message.isAssistantMessage()) break;
+            if (message.isToolMessage()) batch.add(message);
         }
         if (batch.isEmpty()) {
             return work;
@@ -546,7 +543,7 @@ public class ContextManager {
     /**
      * 收集给定消息里的 {@code role=tool} 结果，按出现顺序。只被 L2 使用：
      * {@link #microCompact} 先按最后一条 assistant 切出已读前缀，再在这份结果上保留最近
-     * {@link #keepRecentToolResults} 条全文。L3 另扫尾部连续 tool 批，不走这里，
+     * {@link #keepRecentToolResults} 条全文。L3 另扫未读的 tool 批，不走这里，
      * 两边也不共用同一套「最近 N 条 / 更旧」划分。
      */
     private List<ChatMessage> collectToolResultMessages(List<ChatMessage> work) {
@@ -601,7 +598,7 @@ public class ContextManager {
         if (ChatModel == null) {
             return work; // 模型不可用 → 放弃 L4
         }
-        if (consecutiveCompactFailures >= MAX_CONSECUTIVE_COMPACT_FAILURES) {
+        if (consecutiveCompactFailures.get() >= MAX_CONSECUTIVE_COMPACT_FAILURES) {
             // 熔断：连续失败过多，本会话不再尝试摘要（前三层的本地裁剪仍在生效）
             log.warn("L4 摘要已连续失败 {} 次，触发熔断，本会话停止摘要尝试。", consecutiveCompactFailures);
             return work;
@@ -627,13 +624,13 @@ public class ContextManager {
                     truncateConversation(toSummarize);
             summary = callLlmForSummary(prompt);
         } catch (Exception e) {
-            consecutiveCompactFailures++;
+            consecutiveCompactFailures.incrementAndGet();
             log.warn("L4 摘要失败({}/{})，放弃本次摘要: {}",
                     consecutiveCompactFailures, MAX_CONSECUTIVE_COMPACT_FAILURES, e.getMessage());
             return work;
         }
 
-        consecutiveCompactFailures = 0; // 摘要成功 → 清零熔断计数
+        consecutiveCompactFailures.set(0); // 摘要成功 → 清零熔断计数
         String sessionId = work.get(0).getSessionId();
         List<ChatMessage> out = new ArrayList<>(1 + tail.size());
         out.add(new ChatMessage("user", "[Conversation compressed.]\n\n" + summary, sessionId));
@@ -646,7 +643,7 @@ public class ContextManager {
         try {
             String sid = fullHistory.get(0).getSessionId();
             String name = "session-" + safeName(sid != null ? sid : "nosession")
-                    + "-" + LocalDateTime.now().format(TS_FMT) + ".json";
+                    + "-" + LocalDateTime.now().format(TS_FMT) + "-" + java.util.UUID.randomUUID() + ".json";
             FileUtils.writeFile(TRANSCRIPT_DIR.resolve(name), objectMapper.writeValueAsString(fullHistory));
         } catch (Exception e) {
             log.warn("L4 transcript 落盘失败（不阻断摘要）: {}", e.getMessage());
